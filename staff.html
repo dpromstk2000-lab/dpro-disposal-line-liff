@@ -174,7 +174,7 @@
         <div class="field">
           <label>管理コード</label>
           <div class="code-row">
-            <input id="adminCode" type="password" inputmode="numeric" autocomplete="one-time-code" placeholder="管理コードを入力">
+            <input id="adminCode" type="password" inputmode="text" autocomplete="current-password" placeholder="個別ログインコードを入力">
             <button class="iconbtn" id="clearAdmin" type="button">削除</button>
           </div>
         </div>
@@ -275,7 +275,7 @@
       state.admin=code;showLoading(true,'スタッフ画面を開いています');
       try{
         await api('/api/public/config');
-        sessionStorage.setItem('dpro_disposal_staff_admin',code);
+        if(COMPANY==='dpro_disposal_demo')sessionStorage.setItem('dpro_disposal_staff_admin',code);else sessionStorage.removeItem('dpro_disposal_staff_admin');
         $('loginView').classList.add('hidden');$('appView').classList.remove('hidden');$('apiStatus').textContent='API接続OK';
         await reloadAll()
       }catch(e){
