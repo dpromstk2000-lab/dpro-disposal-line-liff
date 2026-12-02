@@ -1,0 +1,128 @@
+name: DPRO DISPOSAL common UI review R1
+'on':
+  workflow_dispatch: {}
+  push:
+    paths:
+    - .github/workflows/dpro-disposal-common-ui-review-r1.yml
+permissions:
+  contents: read
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+    - name: Exact source lock and create review HTML
+      shell: bash
+      run: |
+        cat > "$RUNNER_TEMP/disposal-patch.cjs" <<'PATCH_EOF'
+        const fs=require('fs'), crypto=require('crypto'), assert=require('assert/strict');
+        const original=fs.readFileSync('owner.html','utf8');
+        const blob=crypto.createHash('sha1').update(`blob ${Buffer.byteLength(original)}\0`).update(original).digest('hex');
+        assert.equal(blob,'7b268cf6084d697a77b72d956e512c66e6e90f85','Latest source changed; stop rather than overwrite');
+        let s=original; let anchors=0;
+        function replace(a,b){assert.equal(s.split(a).length,2,'anchor '+a.slice(0,90));s=s.replace(a,b);anchors++}
+        const css=`<style id="disposal-common-r1">
+        .main{min-width:0}.kpis{grid-template-columns:repeat(3,minmax(0,1fr))}.kpi[role=button]{cursor:pointer;overflow-wrap:anywhere}.kpi[role=button]:focus-visible,.dcal-cell:focus-visible{outline:3px solid #268577;outline-offset:2px}.disposal-guide{display:block;padding:12px;color:var(--main);font-weight:800;text-decoration:none;border-top:1px solid var(--line)}.disposal-back{margin:0 0 14px}.dcal-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}.dcal-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:5px}.dcal-grid.day{grid-template-columns:1fr}.dcal-cell{min-width:0;min-height:64px;padding:5px;background:#fff;border:1px solid var(--line);border-radius:9px;color:var(--main);cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px}.dcal-cell[aria-pressed=true]{background:#e3f2ed;border:2px solid #267b6e}.dcal-cell small{font-size:12px}.dcal-weekday{text-align:center;font-size:13px;font-weight:800}.dcal-info{margin:10px 0;color:var(--muted)}.dcal-details{margin-top:16px}.dcal-details .schedule-row{min-width:0}.dpro-demo-notice{padding:10px 14px;background:#fff3d9;color:#62470e;font-weight:700}.dpro-demo-notice a{color:inherit}
+        @media(min-width:901px){.layout{width:calc(100% - 32px);margin:0 auto;grid-template-columns:clamp(250px,15vw,272px) minmax(0,1fr)}.sidebar{overscroll-behavior:contain;scrollbar-width:thin}.main{padding-inline:clamp(16px,1.5vw,28px)}}
+        @media(max-width:900px){.disposal-guide{white-space:nowrap;border-top:0}.dcal-cell{min-height:55px;padding:3px}.dcal-cell small{font-size:11px}}
+        @media(max-width:640px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.dcal-grid{gap:3px}.dcal-cell{min-height:48px}}
+        body:has(#appView:not(.hidden)) #dproTutLauncher{display:none!important}
+        </style>`;
+        replace('</head>',css+'\n</head>');
+        replace('      </nav><div class="side-info">','        <button data-view="calendar" type="button">訪問・作業カレンダー</button>\n        <a class="disposal-guide" href="guide-center.html">操作ガイド</a>\n      </nav><div class="side-info">');
+        replace('<main class="main">','<main class="main"><button class="btn btn-ghost disposal-back hidden" id="disposalHomeBack" type="button" data-jump="dashboard">← ホームへ戻る</button>');
+        replace('        <section class="view" id="view-schedule">',`        <section class="view" id="view-calendar"><div class="view-head"><div><h1>訪問・作業カレンダー</h1><p>現地見積り・回収作業・フォロー予定を日・週・月で確認します。</p></div></div><article class="card"><div class="card-body"><div id="dcalBar" class="dcal-bar"></div><h2 id="dcalPeriod"></h2><div class="dcal-info" id="dcalInfo" role="status"></div><div id="dcalGrid" class="dcal-grid"></div><div class="dcal-details"><h2 id="dcalDetailTitle"></h2><div id="dcalDetails" class="schedule"></div></div></div></article></section>
+                <section class="view" id="view-schedule">`);
+        // Keep the native daily list and dashboard preview independent; prior source replaced today's preview with selected day.
+        replace("async function loadDay(d){if(state.fallback){renderDay();return}try{state.day=await api('/api/admin/day?date='+encodeURIComponent(d));state.staff=state.day.staff||state.staff;renderDay();renderTodayPreview();$('navTodayCount').textContent=num(state.day.appointments?.length||0)}catch(e){toast(e.message,'error')}}",`async function loadDay(d){try{const data=state.fallback?{date:d,staff:state.staff,appointments:disposalFallbackDay(d)}:await api('/api/admin/day?date='+encodeURIComponent(d));state.day={...data,appointments:disposalActive(data.appointments||[])};state.staff=data.staff||state.staff;renderDay();if(d===today()){disposalTodayRows=state.day.appointments;renderTodayPreview();$('navTodayCount').textContent=num(data.appointments?.length||0)}}catch(e){$('scheduleList').innerHTML=empty('予定を取得できませんでした。再度表示してください。');toast(e.message,'error')}}`);
+        replace("if(name==='schedule')loadDay($('scheduleDate').value||today());if(name==='intake')prepareIntakeView()", "$('disposalHomeBack').classList.toggle('hidden',name==='dashboard');if(name==='schedule')loadDay($('scheduleDate').value||today());if(name==='calendar')disposalCalendar();else disposalCalGeneration++;if(name==='intake')prepareIntakeView();window.scrollTo({top:0,behavior:'auto'})");
+        // Use the same authoritative GET day route as the native day list, with bounded parallelism, explicit unknowns, and a short-lived cache.
+        const calendar=`
+              function disposalKey(v){if(!v||!Number.isFinite(Date.parse(v)))return '';return toInput(v).slice(0,10)}
+              const disposalDate=k=>new Date(k+'T00:00:00Z');
+              function disposalShift(k,n){const d=disposalDate(k);d.setUTCDate(d.getUTCDate()+n);return d.toISOString().slice(0,10)}
+              function disposalMonth(k,n){const d=disposalDate(k),day=d.getUTCDate();d.setUTCDate(1);d.setUTCMonth(d.getUTCMonth()+n);d.setUTCDate(Math.min(day,new Date(Date.UTC(d.getUTCFullYear(),d.getUTCMonth()+1,0)).getUTCDate()));return d.toISOString().slice(0,10)}
+              function disposalRange(k,m){const d=disposalDate(k);if(m==='day')return[k];const start=m==='week'?disposalShift(k,-d.getUTCDay()):k.slice(0,7)+'-01',n=m==='week'?7:new Date(Date.UTC(d.getUTCFullYear(),d.getUTCMonth()+1,0)).getUTCDate();return Array.from({length:n},(_,i)=>disposalShift(start,i))}
+              function disposalActive(rows){return rows.filter(a=>!['cancelled','canceled','no_show'].includes(a.status)).sort((a,b)=>String(a.start_at).localeCompare(String(b.start_at)))}
+              function disposalFallbackDay(d){return state.cases.flatMap(c=>(c.disposal_appointments||[]).filter(a=>disposalKey(a.start_at)===d).map(a=>({...a,disposal_cases:{case_no:c.case_no,title:c.title,status:c.status,work_city:c.work_city,work_address1:c.work_address1,disposal_customers:c.disposal_customers}})))}
+              let disposalCalDate=today(),disposalCalMode='month',disposalCalGeneration=0,disposalCalCache=new Map(),disposalTodayRows=[];
+              function disposalCalButton(label,fn,on){const b=document.createElement('button');b.type='button';b.className='btn '+(on?'btn-primary':'btn-ghost');b.textContent=label;if(on!==undefined)b.setAttribute('aria-pressed',String(on));b.onclick=fn;return b}
+              function disposalCalendar(force=false){const gen=++disposalCalGeneration,days=disposalRange(disposalCalDate,disposalCalMode);if(force)disposalCalCache.clear();const cache=disposalCalCache,bar=$('dcalBar'),grid=$('dcalGrid');bar.replaceChildren();const move=n=>{disposalCalDate=disposalCalMode==='month'?disposalMonth(disposalCalDate,n):disposalShift(disposalCalDate,n*(disposalCalMode==='week'?7:1));disposalCalendar()};bar.append(disposalCalButton('前へ',()=>move(-1)),disposalCalButton('今日',()=>{disposalCalDate=today();disposalCalendar()}),disposalCalButton('次へ',()=>move(1)));[['day','日'],['week','週'],['month','月']].forEach(([m,l])=>bar.append(disposalCalButton(l,()=>{disposalCalMode=m;disposalCalendar()},m===disposalCalMode)));bar.append(disposalCalButton('最新情報に更新',()=>disposalCalendar(true)));
+                $('dcalPeriod').textContent=disposalCalMode==='month'?disposalCalDate.slice(0,7).replace('-','年')+'月':days[0]+(days.length>1?' ～ '+days.at(-1):'');grid.className='dcal-grid'+(disposalCalMode==='day'?' day':'');grid.replaceChildren();if(disposalCalMode!=='day')['日','月','火','水','木','金','土'].forEach(l=>{const h=document.createElement('div');h.className='dcal-weekday';h.textContent=l;grid.append(h)});if(disposalCalMode==='month')for(let i=0;i<disposalDate(days[0]).getUTCDay();i++)grid.append(document.createElement('div'));
+                const buttons=new Map();for(const d of days){const b=document.createElement('button');b.type='button';b.className='dcal-cell';b.dataset.date=d;b.setAttribute('aria-pressed',String(d===disposalCalDate));const n=document.createElement('strong'),v=document.createElement('small');n.textContent=String(Number(d.slice(-2)));v.textContent='取得中';b.append(n,v);b.onclick=()=>{disposalCalDate=d;disposalCalendar()};grid.append(b);buttons.set(d,v)}
+                function paint(){if(gen!==disposalCalGeneration)return;let done=0,failed=0,total=0;for(const d of days){const x=cache.get(d);if(x?.rows){done++;total+=x.rows.length;buttons.get(d).textContent=x.rows.length+'件'}else if(x?.error){failed++;buttons.get(d).textContent='未取得'}}$('dcalInfo').textContent=done+'／'+days.length+'日取得済み・取得済み予定 '+total+'件'+(failed?'・取得失敗 '+failed+'日（再取得してください）':'');const x=cache.get(disposalCalDate);$('dcalDetailTitle').textContent=disposalCalDate+' の予定'+(x?.rows?'（'+x.rows.length+'件）':'');$('dcalDetails').innerHTML=x?.rows?(x.rows.length?x.rows.map(scheduleHtml).join(''):empty('予定はありません。')):empty(x?.error?'予定を取得できませんでした。':'予定を取得中です。');bindCaseNoLinks()}
+                const pending=days.filter(d=>{const x=cache.get(d);return !x||x.error||Date.now()-x.at>60000||state.fallback});if(state.fallback){for(const d of days)cache.set(d,{rows:disposalActive(disposalFallbackDay(d)),at:Date.now()});paint();return}for(const d of pending)cache.delete(d);paint();let cursor=0;async function worker(){while(gen===disposalCalGeneration&&cursor<pending.length){const d=pending[cursor++];try{const result=await api('/api/admin/day?date='+encodeURIComponent(d));if(gen!==disposalCalGeneration)return;if(!Array.isArray(result.appointments))throw Error('予定応答不正');cache.set(d,{rows:disposalActive(result.appointments),at:Date.now()})}catch(e){if(gen!==disposalCalGeneration)return;cache.set(d,{error:true,at:Date.now()})}paint()}}Promise.all(Array.from({length:Math.min(3,pending.length)},worker)).catch(()=>{});
+              }
+              function disposalKpiInit(){const links={kpiOpen:['cases',''],kpiToday:['schedule',''],kpiCancel:['cases','cancel_requested'],kpiEstimate:['cases','estimate_sent'],kpiProgress:['cases','in_progress'],kpiPayment:['cases','']};Object.entries(links).forEach(([id,[view,status]])=>{const b=$(id).closest('.kpi');b.setAttribute('role','button');b.tabIndex=0;const go=()=>{if(view==='cases'){$('caseSearch').value='';$('caseStatusFilter').value=status;renderCaseTable()}if(view==='schedule')$('scheduleDate').value=today();switchView(view)};b.onclick=go;b.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();go()}}})}
+        `;
+        replace("const rows=(state.day?.appointments||[]).slice(0,5);","const rows=(state.fallback?disposalActive(disposalFallbackDay(today())):disposalTodayRows).slice(0,5);");
+        replace('      function switchView(name){',calendar+'\n      function switchView(name){');
+        replace('      init();','      init();disposalKpiInit();');
+        replace("async function loadCore(){const [config", "async function loadCore(){disposalCalGeneration++;disposalCalCache.clear();const [config");
+        replace("function logout(){sessionStorage", "function logout(){disposalCalGeneration++;disposalCalCache.clear();disposalTodayRows=[];sessionStorage");
+        // Do not change the original login, API write methods, or configuration.
+        const owner=s;
+        let demo=owner;
+        function dr(a,b){assert.equal(demo.split(a).length,2,'demo anchor '+a.slice(0,70));demo=demo.replace(a,b)}
+        dr('<script src="config.js"></script>','<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data: blob:; connect-src \'none\'; form-action \'none\'; base-uri \'none\'">');
+        dr("const IS_DEMO=qs.get('demo')==='1';","const IS_DEMO=true;");
+        // Replace the whole transport, not just a client-side demo flag. No real service is reachable.
+        const apiStart=demo.indexOf('      async function api(path,opt={}){'),apiEnd=demo.indexOf('      function esc(v)',apiStart);assert.ok(apiStart>=0&&apiEnd>apiStart);demo=demo.slice(0,apiStart)+"      async function api(){throw new Error('独立DEMO：外部通信・実データ操作は行いません。')}\n"+demo.slice(apiEnd);
+        demo=demo.replaceAll('090-1111-3201','000-0000-0001').replaceAll('09011113201','00000000001').replaceAll('090-1111-3202','000-0000-0002').replaceAll('09011113202','00000000002').replaceAll('志免中央1-2-3','架空住所 A').replaceAll('宇美中央2-3-4','架空住所 B');
+        const loginStart=demo.indexOf('      async function login(){'),loginEnd=demo.indexOf('      async function loadCore()',loginStart);assert.ok(loginStart>=0&&loginEnd>loginStart);demo=demo.slice(0,loginStart)+`      async function login(){loginError('');if($('adminCode').value.trim()!=='1234')return loginError('公開DEMOコードは1234です。');state.admin='';useFallback();$('loginView').classList.add('hidden');$('appView').classList.remove('hidden');setApi(false,'独立DEMO');renderAll();renderDay();renderTodayPreview();switchView('dashboard')}\n`+demo.slice(loginEnd);
+        dr("const saved=sessionStorage.getItem('dpro_disposal_admin');","const saved=null;");
+        dr("sessionStorage.removeItem('dpro_disposal_admin');","void 0;");
+        dr('<a class="btn btn-ghost" href="index.html?demo=1" target="_blank">お客様画面</a>','<span class="btn btn-ghost">管理画面体験</span>');
+        dr('<a class="disposal-guide" href="guide-center.html">操作ガイド</a>','<a class="disposal-guide" href="#disposalDemoHelp" onclick="document.getElementById(\'disposalDemoHelp\').hidden=false;return false">操作ガイド</a>');
+        dr('<section class="app hidden" id="appView">','<section class="app hidden" id="appView"><div class="dpro-demo-notice">公開DEMO・架空データ専用／実予約・LINE送信・写真送信・本番API接続なし。受付・進捗の模擬操作のみ保存（再読込で初期化）。見積・予定登録・精算等は閲覧体験です。実情報を入力しないでください。</div><div class="dpro-demo-notice" id="disposalDemoHelp" hidden>管理コード1234。ホームのカード、案件一覧、顧客検索、訪問・作業カレンダーを操作できます。電話・店頭受付と案件進捗はこの画面内だけで変更できます。その他の保存はできません。<button type="button" onclick="this.parentElement.hidden=true">閉じる</button></div>');
+        dr("async function postOrDemo(path,payload,success){if(state.fallback){toast(success+'（画面確認用）');return{ok:true}}", "async function postOrDemo(path,payload,success){if(state.fallback){if(path!=='/api/admin/cases/status')throw Error('独立DEMOではこの保存操作はできません。');return{ok:true}} ");
+        dr("intakeAlert('受付内容をSupabaseへ保存しました。','success');","intakeAlert('架空受付をこの画面内に登録しました。再読込で初期化します。','success');");
+        dr("async function reloadAll(){showLoading", "async function reloadAll(){if(state.fallback){renderAll();await loadDay(today());toast('画面内の情報を更新しました。');return}showLoading");
+        // Prevent phone links even when generated by existing detail markup.
+        dr('      init();disposalKpiInit();',"      document.addEventListener('click',e=>{const a=e.target.closest('a[href^=\"tel:\"]');if(a){e.preventDefault();toast('独立DEMOでは電話発信しません。')}},true);init();disposalKpiInit();");
+        // Verify all inline scripts parse; original auth and transport are identical in actual owner.
+        function scripts(x){return [...x.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map(m=>m[1]).filter(x=>x.trim())}for(const x of [original,owner,demo])for(const js of scripts(x))new Function(js);
+        const apiOriginal=original.slice(original.indexOf('      async function api(path,opt={}){'),original.indexOf('      function esc(v)'));assert.ok(owner.includes(apiOriginal));assert.equal(original.match(/async function login\(\)\{[^\n]+/)[0],owner.match(/async function login\(\)\{[^\n]+/)[0]);const writes=x=>[...x.matchAll(/(?:api|postOrDemo)\(['"]([^'"\n]+)['"]/g)].map(m=>m[1]).filter(x=>!x.includes('/api/admin/day'));assert.deepEqual(writes(owner),writes(original));assert.ok(demo.includes("connect-src 'none'"));assert.ok(!demo.includes('src="config.js"'));assert.ok(!demo.includes('await fetch('));
+        fs.writeFileSync('owner.html',owner);fs.writeFileSync('owner-demo.html',demo);console.log(JSON.stringify({anchors,syntax:'PASS',authAndTransport:'unchanged',existingApiRoutes:'unchanged',offlineDemo:'CSP connect-src none; no config.js or fetch'}));
+        PATCH_EOF
+        node --check "$RUNNER_TEMP/disposal-patch.cjs"
+        node "$RUNNER_TEMP/disposal-patch.cjs"
+    - name: Install isolated browser QA dependency
+      shell: bash
+      run: |
+        npm install --prefix "$RUNNER_TEMP/disposalqa" --no-save --package-lock=false playwright@1.56.1
+        "$RUNNER_TEMP/disposalqa/node_modules/.bin/playwright" install --with-deps chromium
+    - name: Mock API and independent DEMO browser QA
+      shell: bash
+      run: |
+        cat > "$RUNNER_TEMP/disposal-browser.cjs" <<'BROWSER_EOF'
+        const {chromium}=require('playwright'),assert=require('node:assert/strict'),http=require('node:http'),fs=require('node:fs'),path=require('node:path');
+        const root=process.cwd();
+        const server=http.createServer((req,res)=>{const u=new URL(req.url,'http://localhost');const p=path.resolve(root,'.'+decodeURIComponent(u.pathname));if(!p.startsWith(root+path.sep)||!fs.existsSync(p)||!fs.statSync(p).isFile()){res.writeHead(404);return res.end('not found')}res.setHeader('Content-Type',p.endsWith('.js')?'application/javascript; charset=utf-8':p.endsWith('.css')?'text/css; charset=utf-8':'text/html; charset=utf-8');fs.createReadStream(p).pipe(res)});
+        (async()=>{let browser;let tests=0;const check=(x,m)=>{assert.ok(x,m);tests++};try{await new Promise(r=>server.listen(0,'127.0.0.1',r));const origin='http://127.0.0.1:'+server.address().port;browser=await chromium.launch({headless:true});fs.mkdirSync('disposal-qa-evidence',{recursive:true});const today=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tokyo',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());const appt=(id,status,h)=>({id,appointment_type:'work',status,start_at:today+'T'+h+':00:00+09:00',end_at:today+'T'+h+':30:00+09:00',disposal_cases:{case_no:'QA-'+id,title:'架空作業',status:'work_scheduled',disposal_customers:{customer_name:'QA架空顧客'}},disposal_staff:{staff_name:'QA担当'}});
+        for(const [w,h] of [[1440,900],[1024,768],[390,844]]){for(const mode of ['owner','owner-demo']){const context=await browser.newContext({viewport:{width:w,height:h},timezoneId:'Asia/Tokyo'});const page=await context.newPage(),errors=[],external=[],routes=[];page.on('pageerror',e=>errors.push(e.message));await page.route('**/*',async route=>{const req=route.request(),u=new URL(req.url());if(mode==='owner'&&u.href===origin+'/config.js')return route.fulfill({contentType:'application/javascript',body:'window.DPRO_DISPOSAL_CONFIG={API_BASE:"https://disposal-qa.invalid",COMPANY_CODE:"qa"};'});if(u.origin===origin)return route.continue();if(mode==='owner'&&u.hostname==='disposal-qa.invalid'){routes.push(req.method()+' '+u.pathname);const headers={'Access-Control-Allow-Origin':'*','Access-Control-Allow-Headers':'*','Access-Control-Allow-Methods':'GET, OPTIONS'};if(req.method()==='OPTIONS')return route.fulfill({status:204,headers});if(req.method()!=='GET'){external.push(req.method()+' '+u.pathname);return route.abort()}let data;if(u.pathname==='/api/public/config')data={ok:true,company:{company_name:'QA架空店舗'},settings:{},staff:[]};else if(u.pathname==='/api/admin/dashboard')data={ok:true,company:{company_name:'QA架空店舗'},kpis:{open_cases:0,today_appointments:2,cancel_requests:0,estimate_follow:0,in_progress:0,payment_waiting:0},by_status:{}};else if(u.pathname==='/api/admin/cases')data={ok:true,cases:[]};else if(u.pathname==='/api/admin/day')data={ok:true,appointments:u.searchParams.get('date')===today?[appt('a','scheduled','10'),appt('b','completed','11'),appt('c','cancelled','12')]:[],staff:[]};else{external.push(u.pathname);return route.abort()}return route.fulfill({status:200,headers,contentType:'application/json',body:JSON.stringify(data)})}external.push(u.href);return route.abort()});await page.goto(origin+'/'+mode+'.html'+(mode==='owner'?'?demo=1':''));if(mode==='owner-demo'){await page.locator('#adminCode').fill('0000');await page.locator('#loginBtn').click();check(!(await page.locator('#appView').isVisible()),'wrong DEMO code accepted')}await page.locator('#adminCode').fill('1234');await page.locator('#loginBtn').click();await page.locator('#appView').waitFor({state:'visible',timeout:15000});check(await page.locator('#view-dashboard').isVisible(),'dashboard');check(await page.locator('.kpi[role=button]').count()===6,'6 KPI links');const dims=await page.evaluate(()=>{const a=document.querySelector('.layout').getBoundingClientRect();return {left:a.left,right:innerWidth-a.right,overflow:document.documentElement.scrollWidth-innerWidth}});check(dims.overflow<=3,JSON.stringify(dims));if(w>900)check(dims.left<=17&&dims.right<=17,JSON.stringify(dims));await page.locator('#nav [data-view="calendar"]').click();await page.locator('#view-calendar').waitFor({state:'visible'});check(await page.locator('.dcal-cell').count()>=28,'month cells');await page.locator('#dcalBar').getByRole('button',{name:'週',exact:true}).click();check(await page.locator('.dcal-cell').count()===7,'week cells');await page.locator('#dcalBar').getByRole('button',{name:'日',exact:true}).click();check(await page.locator('.dcal-cell').count()===1,'day cells');await page.waitForFunction(()=>document.querySelector('#dcalInfo').textContent.includes('1／1日取得済み'));if(mode==='owner')check(await page.locator('#dcalDetails .schedule-row').count()===2,'active count excludes cancelled');await page.locator('#dcalBar').getByRole('button',{name:'次へ',exact:true}).click();await page.waitForFunction(()=>document.querySelector('#dcalInfo').textContent.includes('1／1日取得済み'));if(mode==='owner')check(await page.locator('#dcalDetails .schedule-row').count()===0,'empty next day');await page.locator('#dcalBar').getByRole('button',{name:'今日',exact:true}).click();await page.waitForFunction(()=>document.querySelector('#dcalInfo').textContent.includes('1／1日取得済み'));await page.screenshot({path:`disposal-qa-evidence/${mode}-${w}-calendar.png`,fullPage:true});await page.locator('#disposalHomeBack').click();check(await page.locator('#view-dashboard').isVisible(),'home');await page.locator('#kpiToday').locator('..').click();check(await page.locator('#view-schedule').isVisible(),'KPI route');await page.locator('#disposalHomeBack').click();await page.locator('#nav .disposal-guide').scrollIntoViewIfNeeded();check(await page.locator('#nav .disposal-guide').isVisible(),'guide');if(mode==='owner-demo'){await page.locator('#nav .disposal-guide').click();check(await page.locator('#disposalDemoHelp').isVisible(),'local guide');check(routes.length===0,'DEMO no API');}check(errors.length===0,JSON.stringify(errors));check(external.length===0,JSON.stringify(external));await page.screenshot({path:`disposal-qa-evidence/${mode}-${w}-dashboard.png`,fullPage:true});await context.close();console.log(`PASS ${mode} ${w}x${h}`)}}
+        fs.writeFileSync('disposal-qa-evidence/result.json',JSON.stringify({passed:tests,total:tests,productionWrites:0,mode:'isolated mock + independent DEMO'},null,2));console.log(`PASS ${tests} assertions`)}catch(e){console.error(e);process.exitCode=1}finally{if(browser)await browser.close();server.close()}})();
+        BROWSER_EOF
+        NODE_PATH="$RUNNER_TEMP/disposalqa/node_modules" node "$RUNNER_TEMP/disposal-browser.cjs"
+    - name: Upload QA evidence
+      uses: actions/upload-artifact@v4
+      with:
+        name: DISPOSAL_R1_QA_EVIDENCE
+        path: disposal-qa-evidence/
+        if-no-files-found: error
+        retention-days: 7
+    - name: Upload validated HTML only
+      uses: actions/upload-artifact@v4
+      with:
+        name: DPRO_DISPOSAL_R1_GITHUB_ROOT
+        path: |
+          owner.html
+          owner-demo.html
+        if-no-files-found: error
+        retention-days: 7
