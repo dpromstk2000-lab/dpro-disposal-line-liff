@@ -1,0 +1,256 @@
+name: DPRO DISPOSAL R5 business management QA and publish
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dpro-disposal-business-r5.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+  pages: write
+concurrency:
+  group: disposal-business-r5
+  cancel-in-progress: false
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install isolated browser QA
+        run: |
+          python -m pip install playwright==1.51.0 pypdf==5.4.0
+          python -m playwright install --with-deps chromium
+      - name: Verify exact base and generate only two HTML files
+        run: |
+          mkdir -p /tmp/disposal-r5/base
+          cp owner.html owner-demo.html /tmp/disposal-r5/base/
+          cat > /tmp/disposal-r5/r5.js <<'DPRO_R5_R5_JS_EOF'
+          // DISPOSAL R5: existing case records, no new production write endpoints.
+          const r5Menus={estimates:['見積・契約管理','見積待ち・回答待ちから成約まで'],dispatch:['現場・配車管理','訪問・作業予定、担当・車両の確認'],deadlines:['未対応・期限管理','取消相談・次回対応・期限超過'],settlement:['入金・精算管理','請求・入金・残額を確認'],documents:['帳票・PDF','保存済みデータから帳票の印刷プレビュー'],analysis:['売上・経営分析','取得済み案件・入金記録の集計']};
+          const r5Done=c=>['cancelled','payment_completed'].includes(c.status);
+          const r5Due=c=>!r5Done(c)&&!!c.next_action_at&&Date.parse(c.next_action_at)<Date.now();
+          const r5Pending=c=>!r5Done(c)&&(!!c.next_action||['received','cancel_requested'].includes(c.status));
+          const r5Estimate=c=>['received','reviewing','rough_estimate','visit_scheduled','visit_completed','estimate_sent','contracted'].includes(c.status)||!!latestEstimate(c);
+          const r5Settlement=c=>['contracted','work_scheduled','in_progress','completion_check','completed','payment_completed'].includes(c.status)||!!latestPayment(c);
+          const r5Unpaid=c=>{const p=latestPayment(c);return p?['unpaid','partial'].includes(p.payment_status):c.status==='completed'};
+          const r5Field=c=>!r5Done(c)&&['visit_scheduled','visit_completed','contracted','work_scheduled','in_progress','completion_check','cancel_requested'].includes(c.status);
+          let r5Filter={},r5Period='',r5Generation=0,r5Loading=false;
+          const r5N=v=>Number.isFinite(Number(v))?Number(v):0;
+          const r5Rows=()=>Array.isArray(state.cases)?state.cases:[];
+          const r5Detail=c=>Array.isArray(c.disposal_estimates)&&Array.isArray(c.disposal_payments)&&Array.isArray(c.disposal_appointments);
+          const r5Select=(c,tab)=>{const gen=r5Generation;return openCase(c.id).then(()=>{if(gen===r5Generation&&state.current?.id===c.id&&$('caseDrawer').classList.contains('show'))document.querySelector('#detailTabs [data-tab="'+tab+'"]')?.click()})};
+          const r5Date=v=>v&&Number.isFinite(Date.parse(v))?dt(v):'未設定';
+          function r5Seed(){if(!dsIndependent)return;const now=new Date().toISOString(),d=today(),stamp=(n,h)=>{let x=new Date(d+'T00:00:00+09:00');x.setUTCDate(x.getUTCDate()+n);return new Date(x.getTime()+h*3600000).toISOString()};const seed=[['case3','DS-DEMO-000003','空き家の残置物整理','vacant_property','completed',28000,10000],['case4','DS-DEMO-000004','大型家具の回収','junk_removal','payment_completed',16500,16500],['case5','DS-DEMO-000005','事務所の片付け','junk_removal','work_scheduled',66000,0],['case6','DS-DEMO-000006','生前整理の相談','pre_life_organization','received',null,null]];for(const [id,no,title,service,status,amount,paid] of seed){if(state.cases.some(x=>x.id===id))continue;const isPaid=status==='payment_completed';const c={id,case_no:no,title,service_type:service,status,created_at:stamp(-2,10),updated_at:now,completed_at:['completed','payment_completed'].includes(status)?stamp(-1,16):null,next_action:isPaid?'':status==='completed'?'残額の確認':'次回対応の確認',next_action_at:isPaid?null:stamp(status==='completed'?-1:2,15),assigned_staff_id:'staff-field',disposal_staff:{id:'staff-field',staff_name:'田中 現場責任者'},disposal_customers:{customer_no:'DM-DEMO-'+id.slice(-1),customer_name:'架空顧客 '+id.slice(-1),phone:'000-0000-000'+id.slice(-1)},disposal_items:[],disposal_appointments:status==='work_scheduled'?[{id:'r5-a-'+id,appointment_type:'work',status:'scheduled',start_at:stamp(2,10),end_at:stamp(2,12),assigned_staff_id:'staff-field',disposal_staff:{staff_name:'田中 現場責任者'},vehicle_note:'2t車・2名班'}]:[],disposal_estimates:amount===null?[]:[{id:'r5-e-'+id,estimate_no:'DE-DEMO-'+id.slice(-1),estimate_type:'formal',status:'accepted',subtotal:amount,tax_amount:0,discount_amount:0,buyback_offset_amount:0,total_amount:amount,created_at:stamp(-2,11),disposal_estimate_lines:[{line_type:'labor',item_name:'回収・整理費（税込例）',quantity:1,unit:'式',unit_price:amount,amount}]}],disposal_payments:paid===null?[]:[{id:'r5-p-'+id,payment_status:isPaid?'paid':paid?'partial':'unpaid',billed_amount:amount,paid_amount:paid,paid_at:paid?stamp(-1,16):null,created_at:stamp(-1,16),updated_at:stamp(-1,16),payment_method:'cash'}],disposal_progress_reports:[],disposal_messages:[],disposal_photos:[]};state.cases.push(c)}}
+          function r5DemoKpi(){if(!dsIndependent||!state.dashboard)return;const a=r5Rows();state.dashboard.kpis={...state.dashboard.kpis,open_cases:a.filter(c=>!r5Done(c)).length,today_appointments:a.flatMap(c=>c.disposal_appointments||[]).filter(x=>!['cancelled','canceled','no_show'].includes(x.status)&&disposalKey(x.start_at)===today()).length,cancel_requests:a.filter(c=>c.status==='cancel_requested').length,in_progress:a.filter(c=>c.status==='in_progress').length,estimate_follow:a.filter(c=>c.status==='estimate_sent').length,payment_waiting:a.filter(r5Unpaid).length};}
+          function r5Badge(id,count){const x=$('r5-count-'+id);if(x)x.textContent=num(count)}
+          function r5Metrics(){const a=r5Rows();const counts={estimates:a.filter(c=>!r5Done(c)&&r5Estimate(c)).length,dispatch:a.filter(r5Field).length,deadlines:a.filter(r5Pending).length,settlement:a.filter(r5Unpaid).length};for(const [k,v] of Object.entries(counts))r5Badge(k,v);$('r5Due').textContent=num(a.filter(r5Due).length);$('r5Pending').textContent=num(counts.deadlines);$('r5Completed').textContent=num(a.filter(c=>c.completed_at&&disposalKey(c.completed_at).slice(0,7)===today().slice(0,7)).length);$('r5Scope').textContent=dsIndependent?'架空データ・画面内集計':`取得済み案件 ${a.length}件（最大200件）の集計。全社集計ではありません。`;}
+          function r5Node(tag,txt,cls){let e=document.createElement(tag);if(txt!==undefined)e.textContent=String(txt);if(cls)e.className=cls;return e}
+          function r5Btn(txt,fn,cls='btn btn-ghost'){let b=r5Node('button',txt,cls);b.type='button';b.onclick=fn;return b}
+          function r5Cell(tr,txt){tr.append(r5Node('td',txt??'―'))}
+          function r5Csv(rows){const safe=v=>{let s=String(v??'');if(/^[\s\u0000-\u001f]*[=+\-@]/.test(s)||/^[\t\r\n]/.test(s))s="'"+s;return '"'+s.replace(/"/g,'""')+'"'};return '\ufeff'+rows.map(r=>r.map(safe).join(',')).join('\r\n')+'\r\n'}
+          function r5Download(rows){const blob=new Blob([r5Csv(rows)],{type:'text/csv;charset=utf-8'}),url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='DISPOSAL-'+(dsIndependent?'DEMO-':'')+today()+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
+          function r5Finance(c){const p=latestPayment(c);if(!r5Detail(c))return ['未取得','未取得','未取得'];if(!p)return ['未登録','未登録','未確定'];return [yen(p.billed_amount),yen(p.paid_amount),['cancelled','refunded'].includes(p.payment_status)?'取消・返金':yen(Math.max(0,r5N(p.billed_amount)-r5N(p.paid_amount)))];}
+          function r5FilterRows(name){let a=r5Rows().slice(),f=r5Filter[name]||'all';if(name==='estimates'){a=a.filter(r5Estimate);if(f==='waiting')a=a.filter(c=>c.status==='estimate_sent');if(f==='preparing')a=a.filter(c=>['received','reviewing','rough_estimate','visit_scheduled','visit_completed'].includes(c.status));if(f==='contracted')a=a.filter(c=>c.status==='contracted'||latestEstimate(c)?.status==='accepted')}
+          if(name==='dispatch')a=a.filter(r5Field);if(name==='deadlines'){a=a.filter(r5Pending);if(f==='overdue')a=a.filter(r5Due);if(f==='cancel')a=a.filter(c=>c.status==='cancel_requested');a.sort((a,b)=>Number(r5Due(b))-Number(r5Due(a))||String(a.next_action_at||'9999').localeCompare(String(b.next_action_at||'9999')))}if(name==='settlement'){a=a.filter(r5Settlement);if(f==='waiting')a=a.filter(r5Unpaid);if(f==='paid')a=a.filter(c=>latestPayment(c)?latestPayment(c).payment_status==='paid':c.status==='payment_completed')};return a;}
+          function r5ScopeText(){return dsIndependent?'独立DEMO：架空案件のみ。変更は画面内に保存し、再読込・終了で初期化。':'現在取得済みの案件一覧（最大200件）を表示。明細は案件詳細から取得します。未取得を0円として集計しません。';}
+          async function r5FetchDetails(name){if(dsIndependent||r5Loading||!state.admin||state.fallback)return;const gen=r5Generation;let a=(name==='analysis'?r5Rows():r5FilterRows(name)).filter(c=>!r5Detail(c)).slice(0,20);if(!a.length)return toast('追加取得する明細はありません。');r5Loading=true;r5Render(name);let ok=0,fail=0;try{for(const c of a){if(gen!==r5Generation||!state.admin)break;try{const r=await api('/api/admin/case?id='+encodeURIComponent(c.id));if(gen!==r5Generation||!state.admin)break;if(r.case?.id!==c.id)throw Error('案件が一致しません');state.cases=state.cases.map(x=>x.id===c.id?{...x,...r.case}:x);ok++}catch(e){fail++}}}finally{r5Loading=false;if(gen===r5Generation&&state.admin){r5Render(name);toast(`明細取得 ${ok}件・失敗 ${fail}件`,fail?'error':undefined)}}}
+          function r5Render(name){const root=$('r5-body-'+name);if(!root)return;root.replaceChildren();const note=r5Node('p',r5ScopeText(),'ds-note');root.append(note);if(name==='analysis'){r5Analysis(root);return}const options={estimates:[['all','すべて'],['preparing','見積準備'],['waiting','回答待ち'],['contracted','成約・承諾']],deadlines:[['all','未対応すべて'],['overdue','期限超過'],['cancel','取消相談']],settlement:[['all','すべて'],['waiting','精算待ち・未入金'],['paid','入金済み']]};const bar=r5Node('div',undefined,'r5-tools');for(const [key,label] of options[name]||[]){const b=r5Btn(label,()=>{r5Filter[name]=key;r5Render(name)},'btn '+((r5Filter[name]||'all')===key?'btn-primary':'btn-ghost'));b.setAttribute('aria-pressed',String((r5Filter[name]||'all')===key));bar.append(b)}if(!dsIndependent&&!state.fallback&&['estimates','dispatch','settlement'].includes(name)){const b=r5Btn(r5Loading?'明細取得中…':'明細を取得（最大20件）',()=>r5FetchDetails(name));b.disabled=r5Loading;bar.append(b)}root.append(bar);const a=r5FilterRows(name);root.append(r5Node('p',`${a.length}件`,'sub'));if(!a.length){root.append(r5Node('p','対象案件はありません。','ds-note'));return}const wrap=r5Node('div',undefined,'table-wrap'),table=r5Node('table',undefined,'table r5-table'),thead=r5Node('thead'),tr=r5Node('tr');const cols=['案件・お客様','状態',...(name==='estimates'?['見積状態・金額','有効期限']:name==='dispatch'?['担当・車両','訪問・作業予定']:name==='deadlines'?['次の対応','期限']:name==='settlement'?['請求額','入金額','残額']:['帳票']),'操作'];for(const h of cols)tr.append(r5Node('th',h));thead.append(tr);table.append(thead);const body=r5Node('tbody');for(const c of a){const r=r5Node('tr');r5Cell(r,(c.case_no||'')+' / '+(c.title||'')+' / '+(c.disposal_customers?.customer_name||'―'));r5Cell(r,statusLabel(c.status)+(name==='settlement'&&latestPayment(c)?' / '+(PAYMENT_LABELS[latestPayment(c).payment_status]||latestPayment(c).payment_status):''));if(name==='estimates'){const e=latestEstimate(c);r5Cell(r,e?({draft:'下書き',sent:'回答待ち',accepted:'承諾済み',declined:'見送り'}[e.status]||e.status)+' / '+yen(e.total_amount):r5Detail(c)?'未登録':'明細未取得');r5Cell(r,e?.valid_until||'―')}else if(name==='dispatch'){const ap=(c.disposal_appointments||[]).filter(x=>!['cancelled','canceled','no_show','completed'].includes(x.status)).sort((a,b)=>String(a.start_at).localeCompare(String(b.start_at)));r5Cell(r,(ap[0]?.disposal_staff?.staff_name||c.disposal_staff?.staff_name||'未割当')+' / '+(ap[0]?.vehicle_note||'車両未確認'));r5Cell(r,ap.length?r5Date(ap[0].start_at):r5Detail(c)?'予定未登録':'明細未取得')}else if(name==='deadlines'){r5Cell(r,c.next_action||'受付内容の確認');const td=r5Node('td',(r5Due(c)?'期限超過：':'')+r5Date(c.next_action_at),r5Due(c)?'r5-danger':'');r.append(td)}else if(name==='settlement'){for(const v of r5Finance(c))r5Cell(r,v)}else r5Cell(r,'見積書・請求書・領収書（プレビュー）');const cell=r5Node('td');if(name==='documents'){cell.append(r5Btn('帳票を選ぶ',()=>r5Document(c.id)))}else cell.append(r5Btn(name==='deadlines'?'対応を開く':name==='dispatch'?'予定を開く':name==='settlement'?'精算を開く':'見積を開く',()=>r5Select(c,{estimates:'estimate',dispatch:'appointment',deadlines:'status',settlement:'payment'}[name])));r.append(cell);body.append(r)}table.append(body);wrap.append(table);root.append(wrap)}
+          function r5Analysis(root){const a=r5Rows(),month=r5Period||today().slice(0,7);const controls=r5Node('div',undefined,'r5-tools');const input=r5Node('input');input.type='month';input.value=month;input.setAttribute('aria-label','集計月');input.onchange=()=>{r5Period=input.value||today().slice(0,7);r5Render('analysis')};controls.append(input);if(!dsIndependent&&!state.fallback){const b=r5Btn(r5Loading?'明細取得中…':'明細を取得（最大20件）',()=>r5FetchDetails('analysis'));b.disabled=r5Loading;controls.append(b)}root.append(controls);const monthCases=a.filter(c=>disposalKey(c.created_at).slice(0,7)===month),done=a.filter(c=>disposalKey(c.completed_at).slice(0,7)===month),accepted=monthCases.filter(c=>['contracted','work_scheduled','in_progress','completion_check','completed','payment_completed'].includes(c.status));const payments=a.flatMap(c=>(c.disposal_payments||[]).filter(p=>p.payment_status==='paid'&&disposalKey(p.paid_at).slice(0,7)===month));const total=payments.reduce((s,p)=>s+r5N(p.paid_amount),0),loaded=a.filter(r5Detail).length;const rows=[['当月受付件数',monthCases.length],['当月完了件数（完了日時あり）',done.length],['当月受付の成約段階到達件数',accepted.length],['当月受付の成約段階到達率',monthCases.length?Math.round(accepted.length/monthCases.length*100)+'%':'―'],['取得済み・当月入金済み額',yen(total)],['明細取得件数',loaded+' / '+a.length]];const grid=r5Node('div',undefined,'r5-summary');for(const [k,v] of rows){const c=r5Node('article',undefined,'kpi');c.append(r5Node('small',k),r5Node('strong',v));grid.append(c)}root.append(grid,r5Node('p','入金済み状態かつ入金日時のある精算レコードのみ集計。一部入金・返金・未取得明細は含まれません。売上高・会計帳簿ではありません。成約率は受付月の案件の現在の状態から算出。','ds-note'));root.append(r5Btn('集計CSVを出力',()=>r5Download([['集計月',month],['対象','取得済み案件のみ'],...rows]),'btn btn-primary'));}
+          async function r5Document(id){const gen=r5Generation;let c=r5Rows().find(x=>x.id===id);if(!c)return;if(!dsIndependent){if(!state.admin||state.fallback)return toast('実API接続を確認してください。','error');try{const r=await api('/api/admin/case?id='+encodeURIComponent(id));if(gen!==r5Generation||!state.admin)return;if(r.case?.id!==id)throw Error('案件が一致しません');c=r.case;state.cases=state.cases.map(x=>x.id===id?{...x,...c}:x)}catch(e){return toast(e.message,'error')}}const root=$('r5-doc-preview');root.replaceChildren();root.hidden=false;root.append(r5Node('h2','帳票プレビュー：'+c.case_no));const note=r5Node('p','保存済み情報から作成する下書きです。正式発行・採番・発行履歴・適格請求書対応は別途確認が必要です。','ds-note');root.append(note);const toolbar=r5Node('div',undefined,'r5-tools');const e=latestEstimate(c),p=latestPayment(c);for(const [type,label,allowed] of [['estimate','見積書',!!e],['invoice','請求書',!!p&&!['cancelled','refunded'].includes(p.payment_status)],['receipt','領収書',!!p&&p.payment_status==='paid'&&r5N(p.paid_amount)>0&&!!p.paid_at]]){const b=r5Btn(label,()=>r5PrintPreview(c,type));b.disabled=!allowed;toolbar.append(b)}root.append(toolbar);root.scrollIntoView({block:'nearest'});}
+          function r5PrintPreview(c,type){const labels={estimate:'見積書',invoice:'請求書',receipt:'領収書'},e=latestEstimate(c),p=latestPayment(c);if(type==='estimate'&&!e||type!=='estimate'&&!p||type==='receipt'&&(p.payment_status!=='paid'||!p.paid_at||r5N(p.paid_amount)<=0))return;const area=$('r5-print');area.replaceChildren();const company=state.config?.company||{};area.append(r5Node('h1',labels[type]+'（下書き）'),r5Node('p',(dsIndependent?'DEMO・架空資料 / ':'')+'正式発行前の確認用'),r5Node('h2',(c.disposal_customers?.customer_name||'お客様')+' 様'),r5Node('p','案件：'+c.case_no+'　'+(c.title||'')),r5Node('p','作成日：'+today()),r5Node('p','事業者：'+(company.company_name||'未設定')),r5Node('p','所在地・電話：'+(company.address||'―')+' / '+(company.phone||'―')));if(type==='estimate'){area.append(r5Node('p','見積番号：'+(e.estimate_no||'―')+'　有効期限：'+(e.valid_until||'―')));const t=r5Node('table',undefined,'table'),h=r5Node('tr');for(const v of ['明細','数量','単価','金額'])h.append(r5Node('th',v));t.append(h);for(const l of e.disposal_estimate_lines||[]){if(l.customer_visible===false)continue;const tr=r5Node('tr');for(const v of [l.item_name,l.quantity, yen(l.unit_price),(['discount','buyback'].includes(l.line_type)?'−':'')+yen(l.amount)])r5Cell(tr,v);t.append(tr)}area.append(t);for(const [k,v] of [['小計',e.subtotal],['消費税',e.tax_amount],['値引き',e.discount_amount],['買取相殺',e.buyback_offset_amount],['合計',e.total_amount]])area.append(r5Node('p',k+'：'+yen(v)));if(e.customer_note)area.append(r5Node('p',e.customer_note));}else{area.append(r5Node('h2',(type==='invoice'?'請求額：':'受領額：')+yen(type==='invoice'?p.billed_amount:p.paid_amount)));if(type==='invoice')area.append(r5Node('p','入金額：'+yen(p.paid_amount)+'　残額：'+yen(Math.max(0,r5N(p.billed_amount)-r5N(p.paid_amount)))));else area.append(r5Node('p','入金日時：'+r5Date(p.paid_at)+'　支払方法：'+(p.payment_method||'―')))}const panel=$('r5-print-panel');panel.hidden=false;area.hidden=false;panel.scrollIntoView({block:'nearest'});}
+          function r5ClosePrint(){$('r5-print-panel').hidden=true;$('r5-print').hidden=true;$('r5-print').replaceChildren();$('r5-doc-preview').hidden=true;$('r5-doc-preview').replaceChildren()}
+          function r5Switch(name){r5Generation++;r5ClosePrint();if(name in r5Menus)r5Render(name)}
+          function r5RenderActive(){r5Metrics();const active=document.querySelector('.view.active');const name=active?.id.replace('view-','');if(name in r5Menus)r5Render(name)}
+          function r5Init(){for(const [id,view] of [['r5Due','deadlines'],['r5Pending','deadlines'],['r5Completed','analysis'],['kpiEstimate','estimates'],['kpiPayment','settlement']]){const b=$(id).closest('.kpi');b.setAttribute('role','button');b.tabIndex=0;const go=()=>{if(id==='r5Due')r5Filter.deadlines='overdue';if(id==='r5Pending')r5Filter.deadlines='all';if(id==='kpiEstimate')r5Filter.estimates='waiting';if(id==='kpiPayment')r5Filter.settlement='waiting';switchView(view)};b.onclick=go;b.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();go()}}}$('r5PrintBtn').onclick=()=>window.print();$('r5ClosePrintBtn').onclick=()=>{$('r5-print-panel').hidden=true;$('r5-print').hidden=true;$('r5-print').replaceChildren()};}
+          function r5DemoSave(path,p){if(!dsIndependent||!state.fallback)throw Error('独立DEMO専用です。');const c=r5Rows().find(x=>x.id===p.case_id);if(!c)throw Error('案件が見つかりません。');if(path==='/api/admin/cases/status')return {ok:true};const now=new Date().toISOString(),id=()=>`r5-${Date.now()}-${Math.random().toString(36).slice(2,8)}`,put=(key,obj)=>{const rows=c[key]||[];c[key]=[...rows.filter(x=>x.id!==obj.id),obj]};if(path==='/api/admin/estimates/save'){const lines=p.lines||[];if(!lines.length||lines.some(x=>!Number.isFinite(x.quantity)||x.quantity<=0||!Number.isFinite(x.amount)||x.amount<0))throw Error('明細の数量・金額をご確認ください。');const sum=type=>lines.filter(x=>type(x.line_type)).reduce((s,x)=>s+x.amount,0),subtotal=sum(t=>!['discount','buyback'].includes(t)),discount=sum(t=>t==='discount'),buyback=sum(t=>t==='buyback'),tax=p.tax_amount===undefined?Math.floor(subtotal*.1):p.tax_amount;if(!Number.isFinite(tax)||tax<0)throw Error('税額をご確認ください。');const old=(c.disposal_estimates||[]).find(x=>x.id===p.id);put('disposal_estimates',{...old,...p,id:old?.id||id(),estimate_no:old?.estimate_no||'DE-DEMO-'+Date.now(),subtotal,tax_amount:tax,discount_amount:discount,buyback_offset_amount:buyback,total_amount:Math.max(0,subtotal+tax-discount-buyback),created_at:old?.created_at||now,sent_at:now,disposal_estimate_lines:lines});}else if(path==='/api/admin/appointments/save'){const start=Date.parse(p.start_at),end=Date.parse(p.end_at);if(!Number.isFinite(start)||!Number.isFinite(end)||start<Date.now()||end<=start||start%1800000!==0||end%1800000!==0)throw Error('未来の日時を30分単位で指定してください。');const cfg={...dsDefault,...state.config?.settings},startDay=disposalKey(p.start_at),endDay=disposalKey(p.end_at),day=['sun','mon','tue','wed','thu','fri','sat'][new Date(startDay+'T12:00:00+09:00').getUTCDay()],hours=cfg.business_hours?.[day];if(startDay!==endDay||cfg.closed_dates?.includes(startDay)||!hours||toInput(p.start_at).slice(11)<hours[0]||toInput(p.end_at).slice(11)>hours[1])throw Error('営業日・営業時間内で指定してください。');if(p.assigned_staff_id&&!state.staff.some(x=>x.id===p.assigned_staff_id))throw Error('担当者を確認してください。');put('disposal_appointments',{...p,id:id(),disposal_staff:state.staff.find(x=>x.id===p.assigned_staff_id)||null});}else if(path==='/api/admin/payments/save'){if(!Number.isFinite(p.billed_amount)||!Number.isFinite(p.paid_amount)||p.billed_amount<0||p.paid_amount<0||p.paid_amount>p.billed_amount||p.payment_status==='paid'&&(p.paid_amount!==p.billed_amount||!p.payment_method)||p.payment_status==='partial'&&!(p.paid_amount>0&&p.paid_amount<p.billed_amount)||p.payment_status==='unpaid'&&p.paid_amount!==0)throw Error('精算状態・請求額・入金額・支払方法を確認してください。');const old=(c.disposal_payments||[]).find(x=>x.id===p.id);put('disposal_payments',{...old,...p,id:old?.id||id(),created_at:old?.created_at||now,updated_at:now,paid_at:p.payment_status==='paid'?now:null});}else if(path==='/api/admin/progress/save'){if(!p.title.trim())throw Error('報告タイトルを入力してください。');put('disposal_progress_reports',{...p,id:id(),reported_at:now});}else if(path==='/api/admin/messages/save'){put('disposal_messages',{...p,id:id(),created_at:now,sent_at:now});}else throw Error('この操作は独立DEMOでは行いません。');c.updated_at=now;return {ok:true}}
+          function r5AfterDemoSave(c,tab){if(!dsIndependent||!state.fallback)return;const current=r5Rows().find(x=>x.id===c.id);if(!current)return;state.current=current;disposalCalGeneration++;disposalCalCache.clear();r5DemoKpi();renderAll();renderDrawer(current);document.querySelector('#detailTabs [data-tab="'+tab+'"]')?.click();if($('view-calendar').classList.contains('active'))disposalCalendar();if($('view-schedule').classList.contains('active'))loadDay($('scheduleDate').value||today());}
+          DPRO_R5_R5_JS_EOF
+          cat > /tmp/disposal-r5/patch.py <<'DPRO_R5_PATCH_PY_EOF'
+          from pathlib import Path
+          import hashlib, re, sys
+          ROOT=Path(__file__).parent
+          BASE=ROOT/'base'; OUT=ROOT/'out'; OUT.mkdir(exist_ok=True)
+          EXPECTED={'owner.html':'4598477ca355e63fabf265658be11d52aabb70e1','owner-demo.html':'5311b66d34b34372c9f03904728d4b36a68fc90c'}
+          menus={'estimates':'見積・契約管理','dispatch':'現場・配車管理','deadlines':'未対応・期限管理','settlement':'入金・精算管理','documents':'帳票・PDF','analysis':'売上・経営分析'}
+          def once(s,a,b):
+           assert s.count(a)==1,(a[:80],s.count(a));return s.replace(a,b,1)
+          css='''
+          /* DISPOSAL R5 workflow views */
+          .r5-tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:12px 0}.r5-summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:12px 0}.r5-summary .kpi{overflow-wrap:anywhere;min-width:0}.r5-summary .kpi strong{font-size:clamp(19px,2vw,28px)}.r5-table{min-width:760px}.r5-table td{white-space:normal;overflow-wrap:anywhere}.r5-table td:first-child{min-width:185px}.r5-danger{color:var(--danger);font-weight:800}.r5-table td:last-child{min-width:116px}.r5-table .btn{white-space:normal}.r5-scope{margin:0 0 12px;color:var(--muted);font-size:13px}.r5-print-panel{margin-top:18px}.r5-print{padding:24px;background:#fff;color:#111;overflow-wrap:anywhere}.r5-print h1{font-size:28px}.r5-print p{margin:8px 0}.r5-print table{width:100%;border-collapse:collapse}.r5-print td,.r5-print th{border:1px solid #bbb;padding:8px}.nav .r5-nav{white-space:normal}.r5-nav .nav-badge{font-size:12px}.r5-print[hidden],.r5-print-panel[hidden],#r5-doc-preview[hidden]{display:none!important}
+          @media(max-width:640px){.r5-summary{grid-template-columns:repeat(2,minmax(0,1fr))}.r5-print{padding:12px}.r5-print table{font-size:12px}.nav .r5-nav{white-space:nowrap}}
+          @media print{@page{size:A4;margin:14mm}body:has(#r5-print:not([hidden])){background:#fff!important;min-height:0!important}body:has(#r5-print:not([hidden])) > :not(#appView),body:has(#r5-print:not([hidden])) #appView > :not(.layout),body:has(#r5-print:not([hidden])) .layout > :not(.main),body:has(#r5-print:not([hidden])) .main > :not(#view-documents),body:has(#r5-print:not([hidden])) #view-documents > :not(#r5-print-panel),body:has(#r5-print:not([hidden])) #r5-print-panel > :not(#r5-print){display:none!important}body:has(#r5-print:not([hidden])) #appView,body:has(#r5-print:not([hidden])) .layout,body:has(#r5-print:not([hidden])) .main,body:has(#r5-print:not([hidden])) #view-documents,body:has(#r5-print:not([hidden])) #r5-print-panel{display:block!important;width:100%!important;min-height:0!important;height:auto!important;margin:0!important;padding:0!important;overflow:visible!important;border:0!important;box-shadow:none!important;background:#fff!important}body:has(#r5-print:not([hidden])) #r5-print{padding:0;color:#111}#r5-print tr{break-inside:avoid}#r5-print thead{display:table-header-group}}
+          '''
+          nav=''.join(f'<button class="r5-nav" data-view="{k}" type="button">{v}'+(f' <span class="nav-badge" id="r5-count-{k}">0</span>' if k in ['estimates','dispatch','deadlines','settlement'] else '')+'</button>\n        ' for k,v in menus.items())
+          views=''.join(f'<section class="view" id="view-{k}"><div class="view-head"><div><h1>{v}</h1><p>案件情報と既存業務をつなげて確認します。</p></div></div><article class="card"><div class="card-body" id="r5-body-{k}"></div></article>'+('<article class="card r5-print-panel" id="r5-doc-preview" hidden></article><article class="card r5-print-panel" id="r5-print-panel" hidden><div class="card-head"><button type="button" class="btn btn-primary" id="r5PrintBtn">印刷・PDF保存</button><button type="button" class="btn btn-ghost" id="r5ClosePrintBtn">プレビューを閉じる</button></div><div id="r5-print" class="r5-print" hidden></div></article>' if k=='documents' else '')+'</section>\n' for k,v in menus.items())
+          js=(ROOT/'r5.js').read_text()
+          for name,expected in EXPECTED.items():
+           b=(BASE/name).read_bytes();assert hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()==expected,name
+           s=b.decode();demo=name=='owner-demo.html'
+           s=s.replace('</style>',css+'\n</style>',1)
+           s=once(s,'<button data-view="settings" type="button">',nav+'<button data-view="settings" type="button">')
+           s=once(s,'<section class="view" id="view-settings">',views+'<section class="view" id="view-settings">')
+           anchor='<strong id="kpiPayment">0</strong></article>'
+           s=once(s,anchor,anchor+'<article class="kpi danger"><small>期限超過（取得済み）</small><strong id="r5Due">0</strong></article><article class="kpi warn"><small>未対応（取得済み）</small><strong id="r5Pending">0</strong></article><article class="kpi ok"><small>今月の完了（取得済み）</small><strong id="r5Completed">0</strong></article>')
+           s=once(s,'<div class="alert" id="mainAlert"></div>','<div class="alert" id="mainAlert"></div><p class="r5-scope" id="r5Scope"></p>')
+           if not demo:s=once(s,'<small>精算待ち</small><strong id="kpiPayment">','<small>作業完了・精算確認</small><strong id="kpiPayment">')
+           s=once(s,'function renderAll(){','function renderAll(){r5DemoKpi();')
+           s=once(s,'renderCaseTable();intakeConfigOptions();setIntakeDateLimits();}', 'renderCaseTable();intakeConfigOptions();setIntakeDateLimits();r5RenderActive();}')
+           s=once(s,"window.scrollTo({top:0,behavior:'auto'})}","r5Switch(name);window.scrollTo({top:0,behavior:'auto'})}")
+           s=once(s,'function logout(){','function logout(){r5Generation++;r5ClosePrint();r5Filter={};r5Period="";')
+           if demo:
+            s=once(s,'state.day={date:today(),staff:state.staff,appointments:state.cases.flatMap', 'r5Seed();r5DemoKpi();state.day={date:today(),staff:state.staff,appointments:state.cases.flatMap')
+            s=once(s,'見積・予定登録・精算等は閲覧体験です。','見積・予定・精算・報告・対応メモも模擬保存できます。帳票は下書き・写真は閲覧のみです。')
+            s=once(s,'その他の保存はできません。','見積・予定・精算・報告・対応メモの模擬保存も可能です。写真送信は行いません。')
+            s=once(s,"if(state.fallback){if(path!=='/api/admin/cases/status')throw Error('独立DEMOではこの保存操作はできません。');return{ok:true}}",'if(state.fallback){return r5DemoSave(path,payload)}')
+            for fn,tab in [('saveAppointment','appointment'),('saveEstimate','estimate'),('saveReport','report'),('savePayment','payment'),('saveMessage','messages')]:
+             pattern=r'(async function '+fn+r'\(c\)\{[^\n]+?)if\(!state\.fallback\)await refreshCurrent\(c\.id\)'
+             s,n=re.subn(pattern,lambda m:m[1]+"if(!state.fallback)await refreshCurrent(c.id);else r5AfterDemoSave(c,'"+tab+"')",s);assert n==1,fn
+            s=once(s,"Object.assign(c,{status:$('fStatus').value,assigned_staff_id:$('fStaff').value||null,next_action:","Object.assign(c,{status:$('fStatus').value,completed_at:['completed','payment_completed'].includes($('fStatus').value)?(c.completed_at||new Date().toISOString()):null,disposal_staff:state.staff.find(x=>x.id===$('fStaff').value)||null,assigned_staff_id:$('fStaff').value||null,next_action:")
+            s=once(s,'renderDrawer(c);renderAll()}}catch(e){toast(e.message,\'error\')}finally{btn.disabled=false}}','r5AfterDemoSave(c,\'status\')}}catch(e){toast(e.message,\'error\')}finally{btn.disabled=false}}')
+           # Insert before init; lexical R4 declarations already initialized.
+           if demo:
+            anchor='      document.addEventListener(\'click\',e=>{const a=e.target.closest(\'a[href^="tel:"]\');'
+            s=once(s,anchor,js+'\n'+anchor)
+           else:s=once(s,'      init();disposalKpiInit();dsInit();',js+'\n      init();disposalKpiInit();dsInit();')
+           s=once(s,'init();disposalKpiInit();dsInit();','init();disposalKpiInit();dsInit();r5Init();')
+           (OUT/name).write_text(s,encoding='utf-8')
+           print(name,len(b),len(s.encode()))
+          DPRO_R5_PATCH_PY_EOF
+          cat > /tmp/disposal-r5/qa.py <<'DPRO_R5_QA_PY_EOF'
+          from playwright.sync_api import sync_playwright
+          from pathlib import Path
+          from datetime import datetime,timedelta
+          from zoneinfo import ZoneInfo
+          import threading,http.server, functools, json
+          root=Path(__file__).parent/'out'
+          server=http.server.ThreadingHTTPServer(('127.0.0.1',0),functools.partial(http.server.SimpleHTTPRequestHandler,directory=str(root)))
+          threading.Thread(target=server.serve_forever,daemon=True).start(); url=f'http://127.0.0.1:{server.server_port}'
+          count=0
+          def ck(v,name):
+           global count
+           assert v,name
+           count+=1
+          with sync_playwright() as p:
+           b=p.chromium.launch(args=['--no-sandbox'])
+           for width in [1440,768,390]:
+            c=b.new_context(viewport={'width':width,'height':900},timezone_id='Asia/Tokyo');pg=c.new_page(); errs=[];external=[]
+            pg.on('pageerror',lambda e:errs.append(str(e)));pg.on('dialog',lambda d:d.accept())
+            def route(r):
+             if r.request.url.startswith(url):r.continue_()
+             else: external.append(r.request.url);r.abort()
+            pg.route('**/*',route);pg.goto(url+'/owner-demo.html');pg.locator('#adminCode').fill('1234');pg.locator('#loginBtn').click();pg.locator('#view-dashboard').wait_for(state='visible');ck(pg.locator('#r5Due').inner_text()!='0','overdue');ck(pg.locator('.kpi').count()>=9,'cards')
+            for view in ['estimates','dispatch','deadlines','settlement','documents','analysis','settings','staff-management','calendar']:
+             pg.locator(f'#nav [data-view="{view}"]').click();ck(pg.locator('#view-'+view).is_visible(),view);ck(pg.evaluate('document.documentElement.scrollWidth<=innerWidth+2'),f'overflow {view} {width}')
+            pg.locator('#nav [data-view="estimates"]').click();pg.locator('#r5-body-estimates button').filter(has_text='見積を開く').first.click();pg.locator('#saveEstimateBtn').wait_for(state='visible');pg.locator('#lineEditor .line-price').first.fill('70000');pg.locator('#saveEstimateBtn').click();ck(pg.locator('#lineEditor .line-price').first.input_value()=='70000','estimate saved');pg.locator('#drawerClose').click();ck('105,800円' in pg.locator('#r5-body-estimates').inner_text(),'estimate listing update')
+            pg.locator('#nav [data-view="settlement"]').click();row=pg.locator('#r5-body-settlement tr').filter(has_text='DS-DEMO-000003');row.get_by_text('精算を開く').click();pg.locator('#payStatus').select_option('paid');pg.locator('#payPaid').fill('28000');pg.locator('#payMethod').select_option('cash');pg.locator('#savePaymentBtn').click();ck(pg.locator('#payPaid').input_value()=='28000','payment saved');pg.locator('#drawerClose').click();ck('0円' in row.inner_text(),'zero outstanding')
+            pg.locator('#nav [data-view="documents"]').click();row=pg.locator('#r5-body-documents tr').filter(has_text='DS-DEMO-000003');row.get_by_text('帳票を選ぶ').click();pg.locator('#r5-doc-preview').get_by_role('button',name='領収書').click();ck('28,000円' in pg.locator('#r5-print').inner_text(),'receipt amount');ck('下書き' in pg.locator('#r5-print').inner_text(),'draft label');ck(pg.locator('#r5PrintBtn').is_visible(),'print button');
+            if width==1440:pg.pdf(path=str(root.parent/'qa_receipt.pdf'),prefer_css_page_size=True)
+            pg.locator('#nav [data-view="dispatch"]').click();pg.locator('#r5-body-dispatch tr').filter(has_text='DS-DEMO-000005').get_by_text('予定を開く').click();tom=datetime.now(ZoneInfo('Asia/Tokyo')).date()+timedelta(days=1)
+            while tom.weekday()==6:tom+=timedelta(days=1)
+            pg.locator('#aStart').fill(str(tom)+'T10:00');pg.locator('#aEnd').fill(str(tom)+'T11:00');pg.locator('#aVehicle').fill('QA車両');pg.locator('#saveAppointmentBtn').click();ck('QA車両' in pg.locator('[data-panel="appointment"]').inner_text(),'appointment saved');pg.locator('#drawerClose').click()
+            pg.locator('#nav [data-view="analysis"]').click();pg.screenshot(path=str(root.parent/f'qa-analysis-{width}.png'),full_page=True);ck('取得済み・当月入金済み額' in pg.locator('#r5-body-analysis').inner_text(),'analysis');
+            with pg.expect_download() as dw:pg.get_by_role('button',name='集計CSVを出力').click()
+            ck(dw.value.suggested_filename.endswith('.csv'),'csv');
+            pg.reload();pg.locator('#adminCode').fill('1234');pg.locator('#loginBtn').click();pg.locator('#view-dashboard').wait_for(state='visible');pg.locator('#nav [data-view="settlement"]').click();ck('18,000円' in pg.locator('#r5-body-settlement tr').filter(has_text='DS-DEMO-000003').inner_text(),'reset');ck(not errs,errs);ck(not external,external);c.close();print('DEMO PASS',width,count,flush=True)
+           b.close()
+          server.shutdown();print('PASS',count)
+          DPRO_R5_QA_PY_EOF
+          cat > /tmp/disposal-r5/qa_owner.py <<'DPRO_R5_QA_OWNER_PY_EOF'
+          from pathlib import Path
+          from playwright.sync_api import sync_playwright
+          import os,json
+          root=Path(__file__).parent/'out'
+          source=(root/'owner.html').read_text()
+          # Isolate all API calls in a mock. No real API / credential used.
+          mock='''<script>
+          window.DPRO_DISPOSAL_CONFIG={API_BASE:'https://cbknucemarcpbscirzyv.supabase.co/functions/v1/dpro-disposal-control-adapter',COMPANY_CODE:'qa-r5'};
+          const qaStore=new Map();Object.defineProperty(window,'sessionStorage',{value:{getItem:k=>qaStore.get(k)||null,setItem:(k,v)=>qaStore.set(k,String(v)),removeItem:k=>qaStore.delete(k)}});
+          window.qaCalls=[];const d=new Date().toISOString(),company={company_code:'qa-r5',company_name:'QA架空会社',phone:'000-0000-0000',address:'架空',default_slot_minutes:30},settings={settings_version:1,booking_days_ahead:60,min_lead_hours:12,business_hours:{mon:['09:00','18:00']},closed_dates:[],service_areas:['QA']},staff=[];
+          const record={id:'qa-case1',case_no:'QA-001',title:'架空案件',service_type:'junk_removal',status:'completed',created_at:d,updated_at:d,completed_at:d,next_action:'精算確認',next_action_at:'2020-01-01T00:00:00Z',disposal_customers:{customer_name:'架空顧客'}};
+          const detail={...record,disposal_estimates:[{id:'qa-e',estimate_no:'QA-E',status:'accepted',subtotal:10000,tax_amount:1000,total_amount:11000,created_at:d,disposal_estimate_lines:[{item_name:'回収費',quantity:1,unit_price:10000,amount:10000}]}],disposal_payments:[{id:'qa-p',payment_status:'unpaid',billed_amount:11000,paid_amount:0,created_at:d}],disposal_appointments:[],disposal_items:[],disposal_progress_reports:[],disposal_photos:[],disposal_messages:[]};
+          window.fetch=async (url,opt={})=>{const u=new URL(url),p=u.pathname.split('/dpro-disposal-control-adapter')[1],method=opt.method||'GET';qaCalls.push([p,method]);let body;if(method!=='GET')return new Response(JSON.stringify({ok:false,message:'QA read-only'}),{status:403});if(p==='/api/public/config')body={ok:true,company,settings,staff};else if(p==='/api/admin/dashboard')body={ok:true,company,kpis:{open_cases:1,today_appointments:0,payment_waiting:1},by_status:{completed:1}};else if(p==='/api/admin/cases')body={ok:true,cases:[record]};else if(p==='/api/admin/day')body={ok:true,appointments:[],staff};else if(p==='/api/admin/case')body={ok:true,case:detail};else if(p==='/api/admin/owner-settings-r4')body={ok:true,capability:'owner-settings-r4',company,settings,staff};else return new Response(JSON.stringify({ok:false,message:'QA unknown route'}),{status:404});return new Response(JSON.stringify(body),{status:200});};
+          </script>'''
+          source=source.replace('<script src="config.js"></script>',mock,1)
+          count=0
+          def ck(v,name):
+           global count
+           assert v,name
+           count+=1
+          with sync_playwright() as p:
+           opts={'args':['--no-sandbox']};
+           if os.getenv('R5_BROWSER'):opts['executable_path']=os.environ['R5_BROWSER']
+           b=p.chromium.launch(**opts)
+           for width in [1440,768,390]:
+            ctx=b.new_context(viewport={'width':width,'height':900},timezone_id='Asia/Tokyo');page=ctx.new_page();errors=[];external=[];page.on('pageerror',lambda e:errors.append(str(e)));page.route('**/*',lambda r:(external.append(r.request.url),r.abort()));page.set_content(source);page.locator('#adminCode').fill('qa-code');page.locator('#loginBtn').click();page.locator('#view-dashboard').wait_for(state='visible');ck(page.locator('#r5Due').inner_text()=='1','deadline count');
+            for name in ['estimates','dispatch','deadlines','settlement','documents','analysis']:
+             page.locator(f'#nav [data-view="{name}"]').click();ck(page.locator('#view-'+name).is_visible(),name);ck(page.evaluate('document.documentElement.scrollWidth<=innerWidth+2'),'overflow '+name)
+            page.locator('#nav [data-view="settlement"]').click();ck('未取得' in page.locator('#r5-body-settlement').inner_text(),'unknown amount');page.get_by_role('button',name='明細を取得（最大20件）').click();page.get_by_text('11,000円',exact=True).first.wait_for(state='visible');ck('11,000円' in page.locator('#r5-body-settlement').inner_text(),'fetched amount');
+            page.locator('#nav [data-view="documents"]').click();page.get_by_role('button',name='帳票を選ぶ').click();page.locator('#r5-doc-preview').get_by_role('button',name='見積書').click();ck('11,000円' in page.locator('#r5-print').inner_text(),'estimate preview');ck(page.locator('#r5-doc-preview').get_by_role('button',name='領収書').is_disabled(),'unpaid receipt disabled');
+            page.locator('#nav [data-view="settings"]').click();page.locator('#dsSettingsSave').wait_for(state='visible');ck(page.locator('#dsSettingsSave').is_enabled(),'R4 settings preserved');ck(all(x[1]=='GET' for x in page.evaluate('qaCalls')),'no write');ck(not external,external);ck(not errors,errors);ctx.close();print('OWNER MOCK PASS',width,count,flush=True)
+           b.close()
+          print('PASS',count)
+          DPRO_R5_QA_OWNER_PY_EOF
+          python /tmp/disposal-r5/patch.py
+          python - <<'R5_CHECK'
+          from pathlib import Path
+          import hashlib, re, subprocess
+          root=Path('/tmp/disposal-r5'); expected={'owner.html':'d302e142bd03d0278d583daa18b9610bd57ede08','owner-demo.html':'4c6c39a5609e8390dd708c5bbda9442e6296695f'}
+          for file,sha in expected.items():
+           b=(root/'out'/file).read_bytes(); assert hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()==sha, file
+           for i,s in enumerate(re.findall(r'<script\b[^>]*>(.*?)</script>',b.decode(),re.S)):
+            if s.strip():
+             js=root/(file+str(i)+'.js');js.write_text(s);subprocess.run(['node','--check',str(js)],check=True)
+          print('R5 exact locally verified outputs and syntax PASS')
+          R5_CHECK
+      - name: Browser operation QA - isolated demo and mocked owner
+        run: |
+          set -o pipefail
+          python /tmp/disposal-r5/qa.py | tee /tmp/disposal-r5/demo-qa.log
+          python /tmp/disposal-r5/qa_owner.py | tee /tmp/disposal-r5/owner-qa.log
+          python - <<'PDF_CHECK'
+          from pypdf import PdfReader
+          r=PdfReader('/tmp/disposal-r5/qa_receipt.pdf')
+          assert len(r.pages)==1
+          p=r.pages[0]; assert abs(float(p.mediabox.width)-595)<3 and abs(float(p.mediabox.height)-842)<3
+          print('A4 receipt preview PASS')
+          PDF_CHECK
+      - name: Publish checked HTML only (no force push)
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          git diff --quiet HEAD origin/main -- owner.html owner-demo.html config.js staff.html || { echo 'STOP: related source changed'; exit 1; }
+          cp /tmp/disposal-r5/out/owner.html /tmp/disposal-r5/out/owner-demo.html .
+          git diff --check
+          git add -- owner.html owner-demo.html
+          python - <<'SCOPE'
+          import subprocess
+          assert set(subprocess.check_output(['git','diff','--cached','--name-only'],text=True).splitlines())=={'owner.html','owner-demo.html'}
+          SCOPE
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'DISPOSAL R5: business management and isolated demo operations'
+          git rebase origin/main
+          git push origin HEAD:main
+      - name: Save QA evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: disposal-r5-business-qa
+          path: |
+            /tmp/disposal-r5/*-qa.log
+            /tmp/disposal-r5/qa_receipt.pdf
+            /tmp/disposal-r5/qa-analysis-*.png
+          if-no-files-found: ignore
+      - name: Request Pages publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X POST repos/${{ github.repository }}/pages/builds || echo 'Check Pages publication separately'
