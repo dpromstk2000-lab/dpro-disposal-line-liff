@@ -95,7 +95,7 @@ jobs:
           for name,expected in EXPECTED.items():
            b=(BASE/name).read_bytes();assert hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()==expected,name
            s=b.decode();demo=name=='owner-demo.html'
-           s=s.replace('</style>',css+'\n</style>',1)
+           s=s.replace('  </style>',css+'\n  </style>',1)
            s=once(s,'<button data-view="settings" type="button">',nav+'<button data-view="settings" type="button">')
            s=once(s,'<section class="view" id="view-settings">',views+'<section class="view" id="view-settings">')
            anchor='<strong id="kpiPayment">0</strong></article>'
@@ -203,7 +203,7 @@ jobs:
           python - <<'R5_CHECK'
           from pathlib import Path
           import hashlib, re, subprocess
-          root=Path('/tmp/disposal-r5'); expected={'owner.html':'d302e142bd03d0278d583daa18b9610bd57ede08','owner-demo.html':'4c6c39a5609e8390dd708c5bbda9442e6296695f'}
+          root=Path('/tmp/disposal-r5'); expected={'owner.html':'1ba1bb9a5aa7bf3a280f44c483e72e04849b372d','owner-demo.html':'eea99f7845b5b351dfa7b12b70d8c993cf8e425b'}
           for file,sha in expected.items():
            b=(root/'out'/file).read_bytes(); assert hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()==sha, file
            for i,s in enumerate(re.findall(r'<script\b[^>]*>(.*?)</script>',b.decode(),re.S)):
