@@ -1,0 +1,365 @@
+name: DPRO DISPOSAL production settings R4 review
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dpro-disposal-production-settings-r4-review.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: qa-only-disposable
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Generate review files and lock current HTML
+        shell: bash
+        run: |
+          set -euo pipefail
+          D="$RUNNER_TEMP/disposal-r4-review"
+          mkdir -p "$D/candidate"
+          cat > "$D/owner-settings-api.js" <<'DISPOSAL_R4_FILE_0_EOF'
+          // R4 review candidate. Insert into existing adapter, not a separate Worker.
+          const r4Routes = new Set(['/api/admin/owner-settings-r4','/api/admin/owner-settings-r4/staff']);
+          function r4Bad(message){throw new ApiError(400,'SETTINGS_INVALID',message)}
+          function r4Text(v,max,required=false){if(typeof v!=='string')r4Bad('文字列を確認してください。');v=v.trim();if(v.length>max||(required&&!v))r4Bad('文字数を確認してください。');return v}
+          function r4Int(v,min,max){if(!Number.isInteger(v)||v<min||v>max)r4Bad('数値の範囲を確認してください。');return v}
+          function r4Bool(v){if(typeof v!=='boolean')r4Bad('設定値を確認してください。');return v}
+          function r4Object(v){if(!v||typeof v!=='object'||Array.isArray(v))r4Bad('入力形式を確認してください。');return v}
+          function r4List(v,max,len){if(!Array.isArray(v)||v.length>max)r4Bad('一覧の件数を確認してください。');return [...new Set(v.map(x=>r4Text(x,len,true)))]}
+          const r4Days=['mon','tue','wed','thu','fri','sat','sun'];
+          const r4Flags=['same_day_enabled','photo_estimate_enabled','buyback_offset_enabled','customer_progress_enabled'];
+          function r4DateValid(x){if(!/^\d{4}-\d{2}-\d{2}$/.test(x))return false;const d=new Date(x+'T00:00:00Z');return Number.isFinite(d.getTime())&&d.toISOString().slice(0,10)===x}
+          function r4Today(){return new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tokyo',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date())}
+          function r4Settings(b){r4Object(b);const c=r4Object(b.company),s=r4Object(b.settings),hours=r4Object(s.business_hours);if(Object.keys(hours).length!==7||!r4Days.every(k=>Object.hasOwn(hours,k)))r4Bad('曜日別営業時間を確認してください。');const out={};for(const k of r4Days){const h=hours[k];if(h===null){out[k]=null;continue}if(!Array.isArray(h)||h.length!==2||h.some(x=>typeof x!=='string'||!/^([01]\d|2[0-3]):(00|30)$/.test(x))||h[0]>=h[1])r4Bad('営業時間は30分単位で設定してください。');out[k]=h}const closed=r4List(s.closed_dates,366,10);if(closed.some(x=>!r4DateValid(x)))r4Bad('休業日の日付を確認してください。');const settings={business_hours:out,closed_dates:closed,service_areas:r4List(s.service_areas,100,100),booking_days_ahead:r4Int(s.booking_days_ahead,1,365),min_lead_hours:r4Int(s.min_lead_hours,0,720)};for(const k of r4Flags)settings[k]=r4Bool(s[k]);return {version:r4Int(b.version,1,2147483646),company:{company_name:r4Text(c.company_name,120,true),phone:r4Text(c.phone,50),address:r4Text(c.address,300)},settings}}
+          function r4Staff(b){r4Object(b);const role=b.role;if(!['field','estimator','manager','office'].includes(role))r4Bad('担当区分を確認してください。');const id=b.id==null?null:r4Text(b.id,36,true);if(id&&!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id))r4Bad('スタッフIDを確認してください。');const code=r4Text(b.staff_code,50,true);if(!/^[A-Za-z0-9_-]+$/.test(code))r4Bad('スタッフコードは半角英数字・ハイフン・下線を使用してください。');const active=r4Bool(b.is_active),issue=r4Bool(b.issue_login);if(issue&&!active)r4Bad('停止中のスタッフにログインコードは発行できません。');const stamp=id?r4Text(b.updated_at,50,true):null;if(id&&!Number.isFinite(Date.parse(stamp)))r4Bad('最新情報を読み直してください。');return {id,updated_at:stamp,staff_name:r4Text(b.staff_name,80,true),staff_code:code,role,is_active:active,issue_login:issue}}
+          async function r4OwnerRoute(req,company,route,jsonBody){
+           if(!company||company.is_demo!==false||company.production_guard!==true)throw new ApiError(403,'PRODUCTION_ONLY','公開DEMOでは本番設定を変更できません。');
+           const actor=await bearerActor(req,company);
+           if(!actor||actor.mode!=='session'||actor.actor_type!=='owner'||actor.role!=='owner'||!actor.capabilities.includes('owner:*'))throw new ApiError(403,'OWNER_REQUIRED','オーナー認証が必要です。');
+           let action,body={},issued=null;
+           if(req.method==='GET'&&route==='/api/admin/owner-settings-r4')action='read';
+           else if(req.method==='POST'&&route==='/api/admin/owner-settings-r4'){action='settings';body=r4Settings(jsonBody)}
+           else if(req.method==='POST'&&route==='/api/admin/owner-settings-r4/staff'){action='staff';body=r4Staff(jsonBody);if(body.issue_login){issued=randomToken();body.login_code_hash=await sha256Hex(issued)}body.capabilities=capabilitiesForRole(body.role)}
+           else throw new ApiError(405,'METHOD_NOT_ALLOWED','この操作には対応していません。');
+           const result=await rpc('disposal_owner_settings_r4',{p_company:company.id,p_session:actor.session_id,p_action:action,p_payload:body});
+           if(!result||result.ok!==true)throw new ApiError(409,'SETTINGS_REJECTED','設定を保存できませんでした。最新情報を読み直してください。');
+           return json(req,200,issued?{...result,issued_login_code:issued}:result);
+          }
+          DISPOSAL_R4_FILE_0_EOF
+          cat > "$D/owner-settings-r4.sql" <<'DISPOSAL_R4_FILE_1_EOF'
+          -- Review only. Apply only after isolated DB QA and approved production migration.
+          BEGIN;
+          CREATE FUNCTION public.disposal_owner_settings_r4(p_company uuid,p_session uuid,p_action text,p_payload jsonb DEFAULT '{}'::jsonb)
+          RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER SET search_path = '' AS $$
+          DECLARE
+           c public.disposal_companies%ROWTYPE;
+           cfg public.disposal_settings%ROWTYPE;
+           st public.disposal_staff%ROWTYPE;
+           oldst public.disposal_staff%ROWTYPE;
+           authp public.disposal_auth_profiles%ROWTYPE;
+           owner_id uuid; sid uuid; sc text; sn text; sr text; active boolean; issue boolean;
+           changed boolean; cap text[]; allowed text[]; company_data jsonb; settings_data jsonb; staff_data jsonb;
+          BEGIN
+           -- Session is derived on the server, never from the browser payload.
+           SELECT * INTO c FROM public.disposal_companies WHERE id=p_company AND is_active AND NOT is_demo AND production_guard FOR UPDATE;
+           IF NOT FOUND THEN RAISE EXCEPTION 'R4_COMPANY_DENIED'; END IF;
+           SELECT s.auth_profile_id INTO owner_id FROM public.disposal_sessions s JOIN public.disposal_auth_profiles a ON a.id=s.auth_profile_id AND a.company_id=s.company_id
+           WHERE s.id=p_session AND s.company_id=p_company AND s.principal_type='owner' AND s.role='owner' AND s.revoked_at IS NULL AND s.expires_at>now()
+           AND 'owner:*'=ANY(s.capabilities) AND a.principal_type='owner' AND a.role='owner' AND a.is_active AND 'owner:*'=ANY(a.capabilities)
+           FOR UPDATE OF s,a;
+           IF NOT FOUND THEN RAISE EXCEPTION 'R4_OWNER_DENIED'; END IF;
+           SELECT * INTO cfg FROM public.disposal_settings WHERE company_id=p_company FOR UPDATE;
+           IF NOT FOUND THEN RAISE EXCEPTION 'R4_SETTINGS_MISSING'; END IF;
+           IF p_action='settings' THEN
+            IF (p_payload->>'version')::integer IS DISTINCT FROM cfg.settings_version THEN RAISE EXCEPTION 'R4_STALE_SETTINGS'; END IF;
+            -- Past dates already on record may be retained; cannot add a past closure.
+            IF EXISTS(SELECT 1 FROM jsonb_array_elements_text(p_payload#>'{settings,closed_dates}') d(v) WHERE v::date < (now() AT TIME ZONE 'Asia/Tokyo')::date AND NOT (cfg.closed_dates ? v)) THEN RAISE EXCEPTION 'R4_PAST_CLOSURE'; END IF;
+            UPDATE public.disposal_companies SET company_name=p_payload#>>'{company,company_name}',phone=p_payload#>>'{company,phone}',address=p_payload#>>'{company,address}',updated_at=clock_timestamp() WHERE id=p_company;
+            UPDATE public.disposal_settings SET business_hours=p_payload#>'{settings,business_hours}',closed_dates=p_payload#>'{settings,closed_dates}',service_areas=p_payload#>'{settings,service_areas}',booking_days_ahead=(p_payload#>>'{settings,booking_days_ahead}')::integer,min_lead_hours=(p_payload#>>'{settings,min_lead_hours}')::integer,
+              same_day_enabled=(p_payload#>>'{settings,same_day_enabled}')::boolean,photo_estimate_enabled=(p_payload#>>'{settings,photo_estimate_enabled}')::boolean,buyback_offset_enabled=(p_payload#>>'{settings,buyback_offset_enabled}')::boolean,customer_progress_enabled=(p_payload#>>'{settings,customer_progress_enabled}')::boolean,settings_version=settings_version+1,updated_at=clock_timestamp() WHERE company_id=p_company;
+            INSERT INTO public.disposal_activity_logs(company_id,actor_type,actor_id,action,detail) VALUES(p_company,'owner',owner_id::text,'owner.settings.r4',jsonb_build_object('version',cfg.settings_version+1));
+           ELSIF p_action='staff' THEN
+            sid=(p_payload->>'id')::uuid; sc=p_payload->>'staff_code'; sn=p_payload->>'staff_name'; sr=p_payload->>'role'; active=(p_payload->>'is_active')::boolean; issue=(p_payload->>'issue_login')::boolean;
+            IF sr IS NULL OR sr NOT IN ('field','estimator','manager','office') OR sc IS NULL OR sc !~ '^[A-Za-z0-9_-]{1,50}$' OR sn IS NULL OR length(sn) NOT BETWEEN 1 AND 80 OR active IS NULL OR issue IS NULL OR (issue AND NOT active) THEN RAISE EXCEPTION 'R4_STAFF_INVALID'; END IF;
+            IF issue AND (p_payload->>'login_code_hash' IS NULL OR (p_payload->>'login_code_hash') !~ '^[a-f0-9]{64}$') THEN RAISE EXCEPTION 'R4_HASH_INVALID'; END IF;
+            allowed=CASE WHEN sr='estimator' THEN ARRAY['case:read','case:write','appointment:write','estimate:write','photo:write','report:write','message:write'] ELSE ARRAY['case:read','case:write','appointment:write','photo:write','report:write'] END;
+            SELECT array_agg(v ORDER BY v) INTO cap FROM jsonb_array_elements_text(p_payload->'capabilities') x(v);
+            IF cap IS NULL OR NOT(cap <@ allowed AND allowed <@ cap) THEN RAISE EXCEPTION 'R4_ROLE_CAPABILITY_DENIED'; END IF;
+            IF sid IS NOT NULL THEN
+             SELECT * INTO oldst FROM public.disposal_staff WHERE id=sid AND company_id=p_company FOR UPDATE;
+             IF NOT FOUND OR oldst.role='owner' OR oldst.updated_at IS DISTINCT FROM (p_payload->>'updated_at')::timestamptz THEN RAISE EXCEPTION 'R4_STALE_OR_FOREIGN_STAFF'; END IF;
+            END IF;
+            IF EXISTS(SELECT 1 FROM public.disposal_staff x WHERE x.company_id=p_company AND lower(x.staff_code)=lower(sc) AND x.id IS DISTINCT FROM sid) THEN RAISE EXCEPTION 'R4_DUPLICATE_STAFF_CODE'; END IF;
+            IF sid IS NULL THEN
+             INSERT INTO public.disposal_staff(company_id,staff_code,staff_name,role,is_active) VALUES(p_company,sc,sn,sr,active) RETURNING * INTO st;
+             sid=st.id; changed=true;
+            ELSE
+             changed=oldst.role IS DISTINCT FROM sr OR oldst.staff_code IS DISTINCT FROM sc OR oldst.is_active IS DISTINCT FROM active;
+             UPDATE public.disposal_staff SET staff_code=sc,staff_name=sn,role=sr,is_active=active,updated_at=clock_timestamp() WHERE id=sid AND company_id=p_company RETURNING * INTO st;
+            END IF;
+            SELECT * INTO authp FROM public.disposal_auth_profiles WHERE company_id=p_company AND staff_id=sid AND principal_type='staff' FOR UPDATE;
+            IF FOUND THEN
+             IF authp.role='owner' OR 'owner:*'=ANY(authp.capabilities) THEN RAISE EXCEPTION 'R4_OWNER_PROFILE_DENIED'; END IF;
+             IF changed OR issue THEN
+              UPDATE public.disposal_auth_profiles SET role=sr,capabilities=cap,is_active=CASE WHEN issue THEN true WHEN NOT active THEN false WHEN oldst.is_active=false THEN false ELSE authp.is_active END,login_code_hash=CASE WHEN issue THEN p_payload->>'login_code_hash' ELSE login_code_hash END,credential_version=credential_version+1,updated_at=clock_timestamp() WHERE id=authp.id AND company_id=p_company;
+             END IF;
+            ELSIF issue THEN
+             INSERT INTO public.disposal_auth_profiles(company_id,principal_type,staff_id,login_code_hash,role,capabilities,is_active) VALUES(p_company,'staff',sid,p_payload->>'login_code_hash',sr,cap,true);
+            END IF;
+            IF changed OR issue THEN UPDATE public.disposal_sessions SET revoked_at=clock_timestamp() WHERE company_id=p_company AND staff_id=sid AND principal_type='staff' AND revoked_at IS NULL; END IF;
+            INSERT INTO public.disposal_activity_logs(company_id,actor_type,actor_id,action,detail) VALUES(p_company,'owner',owner_id::text,'owner.staff.r4',jsonb_build_object('staff_id',sid,'active',active,'credential_issued',issue));
+           ELSIF p_action IS DISTINCT FROM 'read' THEN RAISE EXCEPTION 'R4_ACTION_DENIED'; END IF;
+           SELECT jsonb_build_object('company_name',company_name,'company_code',company_code,'phone',phone,'address',address,'default_slot_minutes',default_slot_minutes) INTO company_data FROM public.disposal_companies WHERE id=p_company;
+           SELECT jsonb_build_object('business_hours',business_hours,'closed_dates',closed_dates,'service_areas',service_areas,'booking_days_ahead',booking_days_ahead,'min_lead_hours',min_lead_hours,'same_day_enabled',same_day_enabled,'photo_estimate_enabled',photo_estimate_enabled,'buyback_offset_enabled',buyback_offset_enabled,'customer_progress_enabled',customer_progress_enabled,'settings_version',settings_version) INTO settings_data FROM public.disposal_settings WHERE company_id=p_company;
+           SELECT coalesce(jsonb_agg(jsonb_build_object('id',x.id,'staff_name',x.staff_name,'staff_code',x.staff_code,'role',x.role,'is_active',x.is_active,'updated_at',x.updated_at,'color',x.color,'login_active',coalesce(a.is_active,false)) ORDER BY x.display_order,x.staff_code),'[]'::jsonb) INTO staff_data FROM public.disposal_staff x LEFT JOIN public.disposal_auth_profiles a ON a.company_id=x.company_id AND a.staff_id=x.id AND a.principal_type='staff' WHERE x.company_id=p_company AND x.role<>'owner';
+           RETURN jsonb_build_object('ok',true,'capability','owner-settings-r4','company',company_data,'settings',settings_data,'staff',staff_data);
+          END; $$;
+          REVOKE ALL ON FUNCTION public.disposal_owner_settings_r4(uuid,uuid,text,jsonb) FROM PUBLIC,anon,authenticated;
+          GRANT EXECUTE ON FUNCTION public.disposal_owner_settings_r4(uuid,uuid,text,jsonb) TO service_role;
+          -- Serialize session issuance with owner staff changes to prevent a stale credential
+          -- from creating a new session after the old sessions were revoked.
+          CREATE FUNCTION public.disposal_create_session_r4(p_company uuid,p_profile uuid,p_version integer,p_token_hash text)
+          RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER SET search_path = '' AS $$
+          DECLARE c public.disposal_companies%ROWTYPE; a public.disposal_auth_profiles%ROWTYPE; st public.disposal_staff%ROWTYPE; sess public.disposal_sessions%ROWTYPE;
+          BEGIN
+           SELECT * INTO c FROM public.disposal_companies WHERE id=p_company AND is_active FOR UPDATE;
+           IF NOT FOUND THEN RAISE EXCEPTION 'R4_COMPANY_DENIED'; END IF;
+           SELECT * INTO a FROM public.disposal_auth_profiles WHERE id=p_profile AND company_id=p_company AND is_active AND credential_version=p_version FOR UPDATE;
+           IF NOT FOUND THEN RAISE EXCEPTION 'R4_CREDENTIAL_CHANGED'; END IF;
+           IF a.principal_type='staff' THEN
+            SELECT * INTO st FROM public.disposal_staff WHERE id=a.staff_id AND company_id=p_company AND is_active AND role=a.role;
+            IF NOT FOUND OR a.role='owner' OR 'owner:*'=ANY(a.capabilities) THEN RAISE EXCEPTION 'R4_STAFF_DENIED'; END IF;
+           ELSIF a.principal_type IS DISTINCT FROM 'owner' OR a.role IS DISTINCT FROM 'owner' OR NOT ('owner:*'=ANY(a.capabilities)) THEN RAISE EXCEPTION 'R4_PROFILE_DENIED'; END IF;
+           IF p_token_hash IS NULL OR p_token_hash !~ '^[a-f0-9]{64}$' THEN RAISE EXCEPTION 'R4_HASH_INVALID'; END IF;
+           INSERT INTO public.disposal_sessions(company_id,auth_profile_id,staff_id,principal_type,role,capabilities,token_hash,expires_at) VALUES(p_company,a.id,a.staff_id,a.principal_type,a.role,a.capabilities,p_token_hash,clock_timestamp()+interval '900 seconds') RETURNING * INTO sess;
+           INSERT INTO public.disposal_activity_logs(company_id,actor_type,actor_id,action,detail) VALUES(p_company,a.principal_type,coalesce(a.staff_id,a.id)::text,'auth.session_created',jsonb_build_object('session_id',sess.id,'role',a.role));
+           RETURN jsonb_build_object('expires_at',sess.expires_at,'role',a.role,'capabilities',a.capabilities,'staff_id',a.staff_id);
+          END; $$;
+          REVOKE ALL ON FUNCTION public.disposal_create_session_r4(uuid,uuid,integer,text) FROM PUBLIC,anon,authenticated;
+          GRANT EXECUTE ON FUNCTION public.disposal_create_session_r4(uuid,uuid,integer,text) TO service_role;
+          COMMIT;
+          DISPOSAL_R4_FILE_1_EOF
+          cat > "$D/owner-ui-r4.js" <<'DISPOSAL_R4_FILE_2_EOF'
+          // Insert in owner.html IIFE only; owner-demo.html is not changed.
+          let r4Generation=0,r4Data=null,r4Busy=false;
+          const r4Path='/api/admin/owner-settings-r4';
+          function r4Clear(){r4Generation++;r4Data=null;r4Busy=false;const box=document.getElementById('r4Credential');if(box)box.remove();for(const id of ['dsSettingsSave','dsStaffAdd','dsStaffSave']){$(id).hidden=true;$(id).disabled=true}}
+          function r4Active(name){return $('view-'+name).classList.contains('active')&&!$('appView').classList.contains('hidden')}
+          function r4Eligible(){return !IS_DEMO&&!state.fallback&&!!state.admin&&COMPANY!=='dpro_disposal_demo'&&API==='https://cbknucemarcpbscirzyv.supabase.co/functions/v1/dpro-disposal-control-adapter'}
+          function r4Apply(data){if(data?.ok!==true||data.capability!=='owner-settings-r4'||data.company?.company_code!==COMPANY||!Array.isArray(data.staff)||!Number.isInteger(data.settings?.settings_version))throw Error('設定の接続先を確認できません。');r4Data={ok:data.ok,capability:data.capability,company:data.company,settings:data.settings,staff:data.staff};state.config={...state.config,company:{...state.config.company,...data.company},settings:{...state.config.settings,...data.settings},staff:data.staff.filter(x=>x.is_active&&['field','estimator','manager'].includes(x.role)).map(x=>({id:x.id,staff_name:x.staff_name,staff_code:x.staff_code,role:x.role,color:x.color}))};state.staff=state.config.staff;state.dashboard={...state.dashboard,company:state.config.company};renderAll()}
+          function r4SettingsView(){dsSettings();$('dsSettingsNote').textContent='オーナー認証済み。変更内容は事業者の既存データベースへ保存されます。';$('dsSettingsForm').querySelectorAll('input,textarea').forEach(e=>{if(!e.readOnly)e.disabled=false});for(const [k] of dsWeek){const sync=()=>{$('dsStart-'+k).disabled=!$('dsOpen-'+k).checked;$('dsEnd-'+k).disabled=!$('dsOpen-'+k).checked};$('dsOpen-'+k).onchange=sync;sync()}const b=$('dsSettingsSave');b.textContent='事業者設定を保存';b.hidden=false;b.disabled=false;}
+          async function r4SaveSettings(e){e.preventDefault();if(!r4Data||!r4Eligible()||!r4Active('settings')||r4Busy)return;const g=r4Generation;const b=$('dsSettingsSave');b.disabled=true;r4Busy=true;try{const settings={business_hours:Object.fromEntries(dsWeek.map(([k])=>[k,$('dsOpen-'+k).checked?[$('dsStart-'+k).value,$('dsEnd-'+k).value]:null])),closed_dates:dsLines($('dsClosed').value),service_areas:dsLines($('dsAreas').value),booking_days_ahead:Number($('dsDays').value),min_lead_hours:Number($('dsLead').value)};for(const [id,k] of Object.entries(dsFlags))settings[k]=$(id).checked;const body={version:r4Data.settings.settings_version,company:{company_name:$('dsName').value,phone:$('dsPhone').value,address:$('dsAddress').value},settings};const result=await api(r4Path,{method:'POST',body:JSON.stringify(body)});if(g!==r4Generation||!r4Active('settings'))return;r4Apply(result);r4SettingsView();$('dsSettingsResult').textContent='事業者設定を保存しました。'}catch(err){if(g===r4Generation)$('dsSettingsResult').textContent=err.message+'（保存結果が不明な場合は画面を開き直してください。）'}finally{if(g===r4Generation){r4Busy=false;b.disabled=false}}}
+          function r4StaffRow(x){const row=document.createElement('div');row.className='ds-staff-row';row.style.marginBottom='14px';row.innerHTML='<label>スタッフ名<input data-name maxlength="80" required value="'+attr(x.staff_name||'')+'"></label><label>スタッフコード<input data-code maxlength="50" required value="'+attr(x.staff_code||'')+'"></label><label>担当区分<select data-role>'+Object.entries({manager:'管理担当',estimator:'見積担当',field:'現場担当',office:'事務担当'}).map(([v,t])=>'<option value="'+v+'" '+((x.role||'field')===v?'selected':'')+'>'+t+'</option>').join('')+'</select></label><label><input data-active type="checkbox" '+(x.is_active!==false?'checked':'')+'>利用中</label><label><input data-issue type="checkbox">個別ログインコードを発行・再発行</label><span>'+esc(x.id?(x.login_active?'ログイン有効':'ログイン未設定・停止中'):'未保存')+'</span><button type="button" class="btn btn-primary" data-save>このスタッフを保存</button>';row.querySelector('[data-save]').onclick=async()=>{if(!r4Data||!r4Eligible()||!r4Active('staff-management')||r4Busy)return;const body={id:x.id||null,updated_at:x.updated_at||null,staff_name:row.querySelector('[data-name]').value,staff_code:row.querySelector('[data-code]').value,role:row.querySelector('[data-role]').value,is_active:row.querySelector('[data-active]').checked,issue_login:row.querySelector('[data-issue]').checked};if((body.issue_login||x.id&&(body.role!==x.role||body.staff_code!==x.staff_code||body.is_active!==x.is_active))&&!confirm('認証・担当区分を変更すると、このスタッフの既存セッションが失効します。保存しますか？'))return;const g=r4Generation;r4Busy=true;row.querySelector('[data-save]').disabled=true;try{const result=await api(r4Path+'/staff',{method:'POST',body:JSON.stringify(body)});if(g!==r4Generation||!r4Active('staff-management'))return;const credential=result.issued_login_code;r4Apply(result);r4StaffView();$('dsStaffResult').textContent='スタッフ情報を保存しました。';if(credential){const el=document.createElement('div');el.id='r4Credential';el.className='ds-note';const p=document.createElement('p');p.textContent='新しい個別ログインコード（この画面でのみ表示）。安全な方法で本人にお渡しください。';const code=document.createElement('code');code.style.overflowWrap='anywhere';code.textContent=credential;const close=document.createElement('button');close.type='button';close.className='btn btn-ghost';close.textContent='表示を閉じる';close.onclick=()=>el.remove();el.append(p,code,close);$('dsStaffResult').after(el)}}catch(err){if(g===r4Generation)$('dsStaffResult').textContent=err.message+'（最新情報を読み直してください。）'}finally{if(g===r4Generation){r4Busy=false;row.querySelector('[data-save]').disabled=false}}};return row}
+          function r4StaffView(){const box=$('dsStaffRows');document.getElementById('r4Credential')?.remove();box.replaceChildren(...r4Data.staff.map(r4StaffRow));$('dsStaffNote').textContent='会社内スタッフの登録・更新・利用停止ができます。削除は行いません。認証変更は既存セッションを失効させます。';$('dsStaffAdd').textContent='スタッフを追加';$('dsStaffAdd').hidden=false;$('dsStaffAdd').disabled=false;$('dsStaffSave').hidden=true;$('dsStaffSave').disabled=true;$('dsStaffForm').onsubmit=e=>e.preventDefault();$('dsStaffAdd').onclick=()=>{if(!r4Busy&&r4Data)box.append(r4StaffRow({role:'field',is_active:true}))};$('dsStaffResult').textContent=''}
+          async function r4Open(name){r4Clear();if(!['settings','staff-management'].includes(name)||!r4Eligible())return;const g=r4Generation;const note=$(name==='settings'?'dsSettingsNote':'dsStaffNote');note.textContent='オーナー権限を確認しています。';try{const data=await api(r4Path);if(g!==r4Generation||!r4Active(name))return;r4Apply(data);if(name==='settings')r4SettingsView();else r4StaffView()}catch(err){if(g===r4Generation&&r4Active(name))note.textContent='設定編集は現在利用できません。既存情報の閲覧のみ可能です。'+err.message}}
+          DISPOSAL_R4_FILE_2_EOF
+          cat > "$D/patch_sources.py" <<'DISPOSAL_R4_FILE_3_EOF'
+          """Review only. Inputs are private current source files. Output files never auto-deploy."""
+          from pathlib import Path
+          import argparse, hashlib, re
+          ROOT=Path(__file__).resolve().parent
+
+          def once(s,a,b):
+              if s.count(a)!=1: raise RuntimeError('source anchor mismatch: '+a[:80])
+              return s.replace(a,b,1)
+
+          def git_blob(data): return hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
+
+          def owner(data):
+              assert git_blob(data)=='be65c2113924566facd22b7e7c93b5b3c200b218','STOP: owner.html changed'
+              s=data.decode('utf-8'); s=once(s,'function switchView(name){','function switchView(name){if(r4Busy){toast("保存処理中です。");return;}')
+              s=once(s,"if(name==='system-check')dsCheck();window.scrollTo", "if(name==='system-check')dsCheck();void r4Open(name);window.scrollTo")
+              s=once(s,'function logout(){','function logout(){r4Clear();')
+              s=once(s,"$('dsSettingsForm').onsubmit=dsSaveSettings;","$('dsSettingsForm').onsubmit=r4SaveSettings;")
+              s=once(s,'      init();disposalKpiInit();dsInit();',(ROOT/'owner-ui-r4.js').read_text()+'\n      init();disposalKpiInit();dsInit();')
+              return s
+
+          def staff(data):
+              assert git_blob(data)=='a2180e15ebdc6b5eb53a342fc9200c02b22d254c','STOP: staff.html changed'
+              s=data.decode('utf-8')
+              s=once(s,'id="adminCode" type="password" inputmode="numeric" autocomplete="one-time-code" placeholder="管理コードを入力"','id="adminCode" type="password" inputmode="text" autocomplete="current-password" placeholder="個別ログインコードを入力"')
+              s=once(s,"sessionStorage.setItem('dpro_disposal_staff_admin',code);","if(COMPANY==='dpro_disposal_demo')sessionStorage.setItem('dpro_disposal_staff_admin',code);else sessionStorage.removeItem('dpro_disposal_staff_admin');")
+              return s
+
+          def adapter(s):
+              # Version, length, unique anchors. Recompare the live V6 source before deployment.
+              assert len(s.encode('utf-16-le'))//2==23029 and 'DPRO-CONTROL-ADAPTER-1.0-DISPOSAL-20260824-R2' in s,'STOP: adapter source changed'
+              s=once(s,'DPRO-CONTROL-ADAPTER-1.0-DISPOSAL-20260824-R2','DPRO-CONTROL-ADAPTER-DISPOSAL-OWNER-SETTINGS-R4-20261202')
+              s=once(s,'Deno.serve(async(req)=>{',(ROOT/'owner-settings-api.js').read_text()+'\nDeno.serve(async(req)=>{')
+              s=once(s,'const {jsonBody}=await readJsonIfAny(req);','if(route==="/api/admin/settings/save")throw new ApiError(410,"LEGACY_SETTINGS_CLOSED","旧設定保存経路は使用できません。"); const {jsonBody}=await readJsonIfAny(req); if(r4Routes.has(route))return await r4OwnerRoute(req,company,route,jsonBody);')
+              pat=r'^async function createSession\(company,profile\)\{[^\n]+\}$'
+              replacement='async function createSession(company,profile){ const token=randomToken(); const result=await rpc("disposal_create_session_r4",{p_company:company.id,p_profile:profile.id,p_version:profile.credential_version,p_token_hash:await sha256Hex(token)}); return {...result,token}; }'
+              s,n=re.subn(pat,lambda _:replacement,s,flags=re.M);assert n==1,'session source changed'
+              s=once(s,'const headers=new Headers(req.headers);','const headers=new Headers(req.headers); headers.delete("x-dpro-adapter-proof"); const proof=Deno.env.get("DISPOSAL_ADAPTER_SHARED_SECRET")||""; if(!company.is_demo&&proof.length<32)throw new ApiError(503,"ADAPTER_PROOF_REQUIRED","本番接続設定が不足しています。"); if(proof.length>=32)headers.set("x-dpro-adapter-proof",proof);')
+              return s
+
+          def worker(s):
+              assert len(s.encode('utf-16-le'))//2==39910,'STOP: Worker source changed'
+              s=once(s,'      if (request.method === "GET" && path === "/api/public/config") return publicConfig(ctx);','''      if(path==="/api/admin/settings/save") throw httpError(410,"旧設定保存経路は使用できません。","LEGACY_SETTINGS_CLOSED");
+                if(path.startsWith("/api/")){
+                  const target=await getCompany(ctx);
+                  if(!target.is_demo){const proof=String(env.DISPOSAL_ADAPTER_SHARED_SECRET||"");const supplied=request.headers.get("x-dpro-adapter-proof")||"";if(proof.length<32||!timingSafeEqual(supplied,proof))throw httpError(403,"認証済みアダプター経由で接続してください。","ADAPTER_REQUIRED");}
+                }
+                if (request.method === "GET" && path === "/api/public/config") return publicConfig(ctx);''')
+              s=once(s,'min_lead_hours: s.min_lead_hours || 12','min_lead_hours: s.min_lead_hours ?? 12')
+              return s
+
+          if __name__=='__main__':
+           p=argparse.ArgumentParser();p.add_argument('--owner');p.add_argument('--staff');p.add_argument('--adapter');p.add_argument('--worker');p.add_argument('--out',required=True);a=p.parse_args();o=Path(a.out);o.mkdir(parents=True,exist_ok=True)
+           for kind,fn,name in [('owner',owner,'owner.html'),('staff',staff,'staff.html'),('adapter',adapter,'index.ts'),('worker',worker,'worker.js')]:
+            src=getattr(a,kind)
+            if src:
+             raw=Path(src).read_bytes();s=fn(raw if kind in ('owner','staff') else raw.decode('utf-8'));(o/name).write_text(s,encoding='utf-8',newline='\n');print('PASS candidate generated:',name)
+          DISPOSAL_R4_FILE_3_EOF
+          cat > "$D/qa-api.cjs" <<'DISPOSAL_R4_FILE_4_EOF'
+          const assert=require('node:assert/strict'),fs=require('fs'),path=require('path'),crypto=require('crypto');
+          const src=fs.readFileSync(path.join(__dirname,'owner-settings-api.js'),'utf8');
+          class ApiError extends Error{constructor(status,code,msg){super(msg);this.status=status;this.code=code}}
+          let calls=[],actor={mode:'session',actor_type:'owner',role:'owner',capabilities:['owner:*'],session_id:'session-a'};const company={id:'company-a',is_demo:false,production_guard:true};
+          const h=new Function('ApiError','bearerActor','rpc','randomToken','sha256Hex','capabilitiesForRole','json',src+'\nreturn {r4Settings,r4Staff,r4OwnerRoute};')(ApiError,async()=>actor,async(n,b)=>{calls.push([n,b]);return {ok:true,capability:'owner-settings-r4'}},()=>crypto.randomBytes(32).toString('base64url'),async v=>crypto.createHash('sha256').update(v).digest('hex'),r=>r==='estimator'?['case:read','case:write','appointment:write','estimate:write','photo:write','report:write','message:write']:['case:read','case:write','appointment:write','photo:write','report:write'],(_r,status,body)=>({status,body}));
+          let n=0;function check(x){assert.ok(x);n++}function bad(fn){assert.throws(fn,ApiError);n++}async function denied(fn){await assert.rejects(fn,ApiError);n++}
+          const cfg=()=>({version:1,company:{company_name:'QA事業者',phone:'000-0000-0000',address:'架空住所'},settings:{business_hours:{mon:['09:00','18:00'],tue:null,wed:null,thu:null,fri:null,sat:null,sun:null},closed_dates:['2028-02-29'],service_areas:['QA'],booking_days_ahead:60,min_lead_hours:0,same_day_enabled:false,photo_estimate_enabled:true,buyback_offset_enabled:true,customer_progress_enabled:true}});
+          const staff=()=>({id:null,updated_at:null,staff_name:'QA staff',staff_code:'QA-1',role:'field',is_active:true,issue_login:false});
+          (async()=>{check(h.r4Settings(cfg()).settings.min_lead_hours===0);check(h.r4Settings(cfg()).company.company_name==='QA事業者');for(const mutate of [b=>b.settings.business_hours.mon=['09:15','18:00'],b=>b.settings.business_hours.mon=['18:00','09:00'],b=>delete b.settings.business_hours.sun,b=>b.settings.business_hours.mon=['24:00','25:00'],b=>b.settings.closed_dates=['2026-02-29'],b=>b.settings.booking_days_ahead=0,b=>b.settings.booking_days_ahead=366,b=>b.settings.min_lead_hours=-1,b=>b.settings.min_lead_hours=1.5,b=>b.settings.same_day_enabled='false',b=>b.company.company_name='',b=>b.version=0,b=>b.settings.service_areas=['']]){const b=cfg();mutate(b);bad(()=>h.r4Settings(b))}check(h.r4Staff(staff()).role==='field');for(const mutate of [b=>b.role='owner',b=>b.role='unknown',b=>b.staff_code='x,y',b=>b.id='not-a-uuid',b=>b.staff_name='',b=>{b.is_active=false;b.issue_login=true},b=>b.is_active='true']){const b=staff();mutate(b);bad(()=>h.r4Staff(b))}const route='/api/admin/owner-settings-r4';let read=await h.r4OwnerRoute({method:'GET'},company,route,null);check(read.status===200);check(calls.at(-1)[1].p_company==='company-a');check(calls.at(-1)[1].p_session==='session-a');for(const a of [null,{...actor,mode:'demo_code'},{...actor,actor_type:'staff'},{...actor,role:'field'},{...actor,capabilities:[]}]){let old=actor;actor=a;const count=calls.length;await denied(()=>h.r4OwnerRoute({method:'GET'},company,route,null));check(calls.length===count);actor=old}await denied(()=>h.r4OwnerRoute({method:'GET'},{...company,is_demo:true},route,null));await denied(()=>h.r4OwnerRoute({method:'GET'},{...company,production_guard:false},route,null));await denied(()=>h.r4OwnerRoute({method:'DELETE'},company,route,null));const b=cfg();b.company_id='foreign';b.session='foreign';b.settings.max_photos_per_case=999;await h.r4OwnerRoute({method:'POST'},company,route,b);check(calls.at(-1)[1].p_company==='company-a');check(!('max_photos_per_case' in calls.at(-1)[1].p_payload.settings));let s=staff();s.issue_login=true;const result=await h.r4OwnerRoute({method:'POST'},company,route+'/staff',s);check(result.body.issued_login_code.length===43);const sent=calls.at(-1)[1].p_payload;check(sent.login_code_hash===crypto.createHash('sha256').update(result.body.issued_login_code).digest('hex'));check(!JSON.stringify(sent).includes(result.body.issued_login_code));check(!('login_code_hash' in result.body));console.log(`PASS ${n} API assertions (mock, no network)`);})().catch(e=>{console.error(e);process.exitCode=1});
+          DISPOSAL_R4_FILE_4_EOF
+          cat > "$D/qa-fixture.sql" <<'DISPOSAL_R4_FILE_5_EOF'
+          -- Isolated disposable postgres only. Never execute against Supabase.
+          CREATE ROLE anon NOLOGIN; CREATE ROLE authenticated NOLOGIN; CREATE ROLE service_role NOLOGIN BYPASSRLS;
+          CREATE TABLE public.disposal_companies(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), company_code text UNIQUE NOT NULL,company_name text NOT NULL,phone text,address text,is_demo boolean NOT NULL DEFAULT false,production_guard boolean NOT NULL DEFAULT true,is_active boolean NOT NULL DEFAULT true,default_slot_minutes integer NOT NULL DEFAULT 30 CHECK(default_slot_minutes=30),updated_at timestamptz NOT NULL DEFAULT now());
+          CREATE TABLE public.disposal_settings(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),company_id uuid UNIQUE NOT NULL REFERENCES disposal_companies(id),business_hours jsonb NOT NULL DEFAULT '{}',closed_dates jsonb NOT NULL DEFAULT '[]',service_areas jsonb NOT NULL DEFAULT '[]',booking_days_ahead int NOT NULL DEFAULT 60 CHECK(booking_days_ahead BETWEEN 1 AND 365),min_lead_hours int NOT NULL DEFAULT 12 CHECK(min_lead_hours>=0),same_day_enabled bool NOT NULL DEFAULT false,photo_estimate_enabled bool NOT NULL DEFAULT true,buyback_offset_enabled bool NOT NULL DEFAULT true,customer_progress_enabled bool NOT NULL DEFAULT true,settings_version int NOT NULL DEFAULT 1,updated_at timestamptz NOT NULL DEFAULT now());
+          CREATE TABLE public.disposal_staff(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),company_id uuid NOT NULL REFERENCES disposal_companies(id),staff_code text NOT NULL,staff_name text NOT NULL,role text NOT NULL CHECK(role IN ('owner','manager','estimator','field','office')),color text NOT NULL DEFAULT '#2f6f68',is_active bool NOT NULL DEFAULT true,display_order int NOT NULL DEFAULT 0,updated_at timestamptz NOT NULL DEFAULT now(),UNIQUE(company_id,staff_code));
+          CREATE TABLE public.disposal_auth_profiles(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),company_id uuid NOT NULL REFERENCES disposal_companies(id),principal_type text NOT NULL CHECK(principal_type IN ('owner','staff')),staff_id uuid REFERENCES disposal_staff(id),login_code_hash text NOT NULL CHECK(length(login_code_hash)=64),role text NOT NULL,capabilities text[] NOT NULL DEFAULT '{}',is_active bool NOT NULL DEFAULT true,credential_version int NOT NULL DEFAULT 1,updated_at timestamptz NOT NULL DEFAULT now());
+          CREATE UNIQUE INDEX disposal_auth_profiles_owner_uq ON public.disposal_auth_profiles(company_id) WHERE principal_type='owner';
+          CREATE UNIQUE INDEX disposal_auth_profiles_staff_uq ON public.disposal_auth_profiles(company_id,staff_id) WHERE principal_type='staff';
+          CREATE TABLE public.disposal_sessions(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),company_id uuid NOT NULL REFERENCES disposal_companies(id),auth_profile_id uuid NOT NULL REFERENCES disposal_auth_profiles(id),staff_id uuid REFERENCES disposal_staff(id),principal_type text NOT NULL,role text NOT NULL,capabilities text[] NOT NULL,token_hash text UNIQUE NOT NULL CHECK(length(token_hash)=64),expires_at timestamptz NOT NULL,revoked_at timestamptz);
+          CREATE TABLE public.disposal_activity_logs(id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,company_id uuid NOT NULL,actor_type text NOT NULL,actor_id text,action text NOT NULL,detail jsonb NOT NULL DEFAULT '{}');
+          GRANT USAGE ON SCHEMA public TO service_role,anon,authenticated;
+          GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO service_role;
+          GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO service_role;
+          DO $$DECLARE t text; BEGIN FOREACH t IN ARRAY ARRAY['disposal_companies','disposal_settings','disposal_staff','disposal_auth_profiles','disposal_sessions','disposal_activity_logs'] LOOP EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY',t); END LOOP; END$$;
+          INSERT INTO public.disposal_companies(id,company_code,company_name,is_demo) VALUES ('00000000-0000-0000-0000-000000000001','qa-a','QA A',false),('00000000-0000-0000-0000-000000000002','qa-b','QA B',false),('00000000-0000-0000-0000-000000000003','qa-demo','QA DEMO',true);
+          INSERT INTO public.disposal_settings(company_id) SELECT id FROM public.disposal_companies;
+          INSERT INTO public.disposal_auth_profiles(id,company_id,principal_type,login_code_hash,role,capabilities) VALUES ('00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000001','owner',repeat('a',64),'owner',ARRAY['owner:*']),('00000000-0000-0000-0000-000000000012','00000000-0000-0000-0000-000000000002','owner',repeat('b',64),'owner',ARRAY['owner:*']);
+          INSERT INTO public.disposal_sessions(id,company_id,auth_profile_id,principal_type,role,capabilities,token_hash,expires_at) VALUES('00000000-0000-0000-0000-000000000021','00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000011','owner','owner',ARRAY['owner:*'],repeat('c',64),now()+interval '15 minutes');
+          INSERT INTO public.disposal_staff(id,company_id,staff_code,staff_name,role) VALUES('00000000-0000-0000-0000-000000000032','00000000-0000-0000-0000-000000000002','QA-B','Foreign Staff','field');
+          DISPOSAL_R4_FILE_5_EOF
+          cat > "$D/qa-db.sql" <<'DISPOSAL_R4_FILE_6_EOF'
+          -- Test database only, deliberately fictitious data.
+          SET ROLE service_role;
+          DO $$
+          DECLARE a uuid:='00000000-0000-0000-0000-000000000001'; b uuid:='00000000-0000-0000-0000-000000000002'; demo uuid:='00000000-0000-0000-0000-000000000003'; os uuid:='00000000-0000-0000-0000-000000000021';
+           r jsonb; p jsonb; staff jsonb; st uuid; ap uuid; ss uuid; v int; ok boolean; n int:=0; caps jsonb:='["case:read","case:write","appointment:write","photo:write","report:write"]';
+          BEGIN
+           ASSERT NOT has_function_privilege('anon','public.disposal_owner_settings_r4(uuid,uuid,text,jsonb)','EXECUTE'); n:=n+1;
+           ASSERT NOT has_function_privilege('authenticated','public.disposal_create_session_r4(uuid,uuid,integer,text)','EXECUTE'); n:=n+1;
+           r:=public.disposal_owner_settings_r4(a,os,'read','{}'); ASSERT r#>>'{company,company_name}'='QA A'; n:=n+1;
+           ok:=false; BEGIN PERFORM public.disposal_owner_settings_r4(b,os,'read','{}'); EXCEPTION WHEN OTHERS THEN ok:=SQLERRM='R4_OWNER_DENIED'; END; ASSERT ok; n:=n+1;
+           ok:=false; BEGIN PERFORM public.disposal_owner_settings_r4(demo,os,'read','{}'); EXCEPTION WHEN OTHERS THEN ok:=SQLERRM='R4_COMPANY_DENIED'; END; ASSERT ok; n:=n+1;
+           p:=jsonb_build_object('version',1,'company',jsonb_build_object('company_name','QA Changed','phone','000-0000-0000','address','Fiction'), 'settings',jsonb_build_object('business_hours','{"mon":["09:00","18:00"],"tue":null,"wed":null,"thu":null,"fri":null,"sat":null,"sun":null}'::jsonb,'closed_dates','[]'::jsonb,'service_areas','["QA"]'::jsonb,'booking_days_ahead',75,'min_lead_hours',0,'same_day_enabled',false,'photo_estimate_enabled',true,'buyback_offset_enabled',true,'customer_progress_enabled',true));
+           r:=public.disposal_owner_settings_r4(a,os,'settings',p); ASSERT r#>>'{company,company_name}'='QA Changed' AND (r#>>'{settings,settings_version}')::int=2 AND (r#>>'{settings,min_lead_hours}')::int=0; n:=n+1;
+           ok:=false; BEGIN PERFORM public.disposal_owner_settings_r4(a,os,'settings',p); EXCEPTION WHEN OTHERS THEN ok:=SQLERRM='R4_STALE_SETTINGS'; END; ASSERT ok; n:=n+1;
+           p:=jsonb_set(p,'{version}','2'); p:=jsonb_set(p,'{settings,closed_dates}','["2000-01-01"]'); ok:=false; BEGIN PERFORM public.disposal_owner_settings_r4(a,os,'settings',p); EXCEPTION WHEN OTHERS THEN ok:=SQLERRM='R4_PAST_CLOSURE'; END; ASSERT ok; n:=n+1;
+           p:=jsonb_set(p,'{settings,closed_dates}','[]'); p:=jsonb_set(p,'{company,company_name}','"Must roll back"');p:=jsonb_set(p,'{settings,booking_days_ahead}','999');ok:=false;BEGIN PERFORM public.disposal_owner_settings_r4(a,os,'settings',p); EXCEPTION WHEN check_violation THEN ok:=true;END;ASSERT ok;ASSERT (SELECT company_name FROM public.disposal_companies WHERE id=a)='QA Changed';n:=n+1;
+           p:=jsonb_build_object('id',null,'staff_name','QA Staff','staff_code','QA-1','role','field','is_active',true,'issue_login',true,'login_code_hash',repeat('d',64),'capabilities',caps);
+           r:=public.disposal_owner_settings_r4(a,os,'staff',p);staff:=r->'staff'->0; st:=(staff->>'id')::uuid; ASSERT staff->>'login_active'='true' AND NOT (r::text LIKE '%'||repeat('d',64)||'%');n:=n+1;
+           SELECT id,credential_version INTO ap,v FROM public.disposal_auth_profiles WHERE company_id=a AND staff_id=st;
+           r:=public.disposal_create_session_r4(a,ap,v,repeat('e',64));ASSERT r->>'role'='field';n:=n+1;SELECT id INTO ss FROM public.disposal_sessions WHERE token_hash=repeat('e',64);
+           ok:=false;BEGIN PERFORM public.disposal_owner_settings_r4(a,ss,'read','{}');EXCEPTION WHEN OTHERS THEN ok:=SQLERRM='R4_OWNER_DENIED';END;ASSERT ok;n:=n+1;
+           ok:=false;BEGIN PERFORM public.disposal_owner_settings_r4(a,os,'staff',p);EXCEPTION WHEN OTHERS THEN ok:=SQLERRM='R4_DUPLICATE_STAFF_CODE';END;ASSERT ok;n:=n+1;
+           ok:=false;BEGIN PERFORM public.disposal_owner_settings_r4(a,os,'staff',jsonb_set(p,'{id}','"00000000-0000-0000-0000-000000000032"'));EXCEPTION WHEN OTHERS THEN ok:=SQLERRM='R4_STALE_OR_FOREIGN_STAFF';END;ASSERT ok;n:=n+1;
+           p:=jsonb_set(p,'{id}',to_jsonb(st));p:=jsonb_set(p,'{updated_at}',staff->'updated_at');p:=jsonb_set(p,'{is_active}','false');p:=jsonb_set(p,'{issue_login}','false');r:=public.disposal_owner_settings_r4(a,os,'staff',p);ASSERT r#>>'{staff,0,is_active}'='false' AND r#>>'{staff,0,login_active}'='false';n:=n+1;
+           ASSERT (SELECT revoked_at IS NOT NULL FROM public.disposal_sessions WHERE id=ss);n:=n+1;
+           ok:=false;BEGIN PERFORM public.disposal_create_session_r4(a,ap,v,repeat('f',64));EXCEPTION WHEN OTHERS THEN ok:=SQLERRM='R4_CREDENTIAL_CHANGED';END;ASSERT ok;n:=n+1;
+           ASSERT (SELECT company_name FROM public.disposal_companies WHERE id=b)='QA B';n:=n+1;
+           ASSERT NOT EXISTS(SELECT 1 FROM public.disposal_activity_logs WHERE detail::text LIKE '%'||repeat('d',64)||'%');n:=n+1;
+           RAISE NOTICE 'PASS % DB assertions (disposable database)',n;
+          END; $$;
+          RESET ROLE;
+          DISPOSAL_R4_FILE_6_EOF
+          cat > "$D/qa-browser.cjs" <<'DISPOSAL_R4_FILE_7_EOF'
+          const {chromium}=require('playwright'),assert=require('node:assert/strict'),http=require('node:http'),fs=require('node:fs'),path=require('node:path');
+          const root=process.cwd(),candidate=process.env.R4_CANDIDATE;
+          const server=http.createServer((req,res)=>{let p=path.resolve(root,'.'+new URL(req.url,'http://localhost').pathname);if(p===path.join(root,'owner.html'))p=path.join(candidate,'owner.html');if(!fs.existsSync(p)||!fs.statSync(p).isFile()){res.writeHead(404);return res.end('not found')}res.setHeader('Content-Type',p.endsWith('.js')?'application/javascript; charset=utf-8':'text/html; charset=utf-8');fs.createReadStream(p).pipe(res)});
+          const apiBase='https://cbknucemarcpbscirzyv.supabase.co/functions/v1/dpro-disposal-control-adapter';
+          (async()=>{let browser,n=0;const check=(b,m)=>{assert.ok(b,m);n++};try{await new Promise(r=>server.listen(0,'127.0.0.1',r));const origin='http://127.0.0.1:'+server.address().port;browser=await chromium.launch();for(const width of [1440,1024,390]){const ctx=await browser.newContext({viewport:{width,height:900},timezoneId:'Asia/Tokyo'});let page=await ctx.newPage(),errors=[],posts=[],forbidden=[],allow=true;page.on('pageerror',e=>errors.push(e.message));page.on('dialog',d=>d.accept());let company={company_code:'qa-live',company_name:'QA架空会社',phone:'000-0000-0000',address:'架空',default_slot_minutes:30},settings={settings_version:1,booking_days_ahead:60,min_lead_hours:12,business_hours:{mon:['09:00','18:00'],tue:null,wed:null,thu:null,fri:null,sat:null,sun:null},closed_dates:[],service_areas:['QA'],same_day_enabled:false,photo_estimate_enabled:true,buyback_offset_enabled:true,customer_progress_enabled:true},staff=[{id:'00000000-0000-0000-0000-000000000032',staff_code:'QA-1',staff_name:'架空担当',role:'field',is_active:true,login_active:true,updated_at:'2026-12-02T00:00:00Z',color:'#2f6f68'}];const payload=()=>({ok:true,capability:'owner-settings-r4',company,settings,staff});await page.route('**/*',async route=>{const req=route.request(),u=new URL(req.url());if(u.href===origin+'/config.js')return route.fulfill({contentType:'application/javascript',body:`window.DPRO_DISPOSAL_CONFIG={API_BASE:${JSON.stringify(apiBase)},COMPANY_CODE:'qa-live'};`});if(u.origin===origin)return route.continue();if(!req.url().startsWith(apiBase+'/')){forbidden.push(u.origin);return route.abort()}const rp=u.pathname.split('/dpro-disposal-control-adapter')[1];const headers={'Access-Control-Allow-Origin':'*','Access-Control-Allow-Headers':'*','Access-Control-Allow-Methods':'GET, POST, OPTIONS'};if(req.method()==='OPTIONS')return route.fulfill({status:204,headers});let data,status=200;if(rp==='/api/public/config')data={ok:true,company,settings,staff};else if(rp==='/api/admin/dashboard')data={ok:true,company,kpis:{open_cases:0,today_appointments:0,cancel_requests:0,estimate_follow:0,in_progress:0,payment_waiting:0},by_status:{}};else if(rp==='/api/admin/cases')data={ok:true,cases:[]};else if(rp==='/api/admin/day')data={ok:true,appointments:[],staff};else if(rp==='/api/admin/owner-settings-r4'&&req.method()==='GET'){if(allow)data=payload();else{status=403;data={ok:false,error:{message:'権限なし'}}}}else if(rp==='/api/admin/owner-settings-r4'&&req.method()==='POST'){let b=req.postDataJSON();posts.push(rp);company={...company,...b.company};settings={...settings,...b.settings,settings_version:settings.settings_version+1};data=payload()}else if(rp==='/api/admin/owner-settings-r4/staff'&&req.method()==='POST'){let b=req.postDataJSON();posts.push(rp);staff.push({...b,id:'00000000-0000-0000-0000-000000000033',login_active:b.issue_login,updated_at:'2026-12-02T01:00:00Z'});data={...payload(),issued_login_code:'QA_FAKE_CODE_NOT_A_REAL_CREDENTIAL'}}else{forbidden.push(rp);return route.abort()}return route.fulfill({status,headers,contentType:'application/json',body:JSON.stringify(data)})});await page.goto(origin+'/owner.html');await page.locator('#adminCode').fill('QA-OWNER-MOCK');await page.locator('#loginBtn').click();await page.locator('#appView').waitFor({state:'visible'});await page.locator('#nav [data-view="settings"]').click();await page.locator('#dsSettingsSave').waitFor({state:'visible'});check(!(await page.locator('#dsName').isDisabled()),'settings authorized');await page.locator('#dsName').fill('QA更新');await page.locator('#dsDays').fill('75');await page.locator('#dsSettingsSave').click();await page.waitForFunction(()=>document.querySelector('#dsSettingsResult').textContent.includes('保存しました'));check(posts.length===1,'settings save');check((await page.locator('#companyName').textContent())==='QA更新','company updated');check((await page.locator('#dsDays').inputValue())==='75','days updated');await page.locator('#nav [data-view="staff-management"]').click();await page.locator('#dsStaffAdd').waitFor({state:'visible'});await page.locator('#dsStaffAdd').click();const row=page.locator('.ds-staff-row').last();await row.locator('[data-name]').fill('QA追加担当');await row.locator('[data-code]').fill('QA-2');await row.locator('[data-issue]').check();await row.locator('[data-save]').click();await page.locator('#r4Credential').waitFor({state:'visible'});check(posts.length===2,'staff save');check((await page.locator('#r4Credential').textContent()).includes('QA_FAKE_CODE_NOT_A_REAL_CREDENTIAL'),'credential one-time view');check(!(await page.evaluate(()=>JSON.stringify(sessionStorage)+JSON.stringify(localStorage))).includes('QA_FAKE_CODE_NOT_A_REAL_CREDENTIAL'),'credential not persisted');await page.locator('#disposalHomeBack').click();check(await page.locator('#r4Credential').count()===0,'credential removed');allow=false;await page.locator('#nav [data-view="settings"]').click();await page.waitForFunction(()=>document.querySelector('#dsSettingsNote').textContent.includes('閲覧のみ'));check(!(await page.locator('#dsSettingsSave').isVisible())&&await page.locator('#dsName').isDisabled(),'unauthorized fail closed');check(posts.length===2,'no unauthorized writes');check(errors.length===0,JSON.stringify(errors));check(forbidden.length===0,JSON.stringify(forbidden));await ctx.close();console.log('PASS mock owner '+width)}console.log('PASS '+n+' browser assertions (mock, no production connection)')}catch(e){console.error(e);process.exitCode=1}finally{if(browser)await browser.close();server.close()}})();
+          DISPOSAL_R4_FILE_7_EOF
+          cat > "$D/REVIEW_README.txt" <<'DISPOSAL_R4_FILE_8_EOF'
+          DPRO DISPOSAL R4 — 本番設定・スタッフ管理 検証候補（2026-12-02）
+          この成果物は公開用ファイルではありません。検証合格・明示承認前のSQL実行、デプロイ、上書き禁止。
+          対象: dpromstk2000-lab/dpro-disposal-line-liff / owner.html, staff.html
+          DB: 既存SupabaseのDISPOSALテーブル。新規DB・Workerは作成しない。
+          既存Edge Function dpro-disposal-control-adapter V6 および Worker dpro-disposal-line-api を対象とするソース差分候補。
+          本体の独立DEMO owner-demo.html、製品サイト、チラシは変更しない。
+
+          検証: 45個の模擬APIアサーションはローカル合格。DB試験は架空のPostgreSQL、ブラウザ試験は模擬APIで実施する。
+          実際のDB/Edge Function/Workerは更新していない。実認証・既存LINE・予約条件の実際の業務反映は未検証。
+          営業時間/休業日等の保存機能と、予約・公開受付側での全条件強制は別の検証対象。後者は必要なら追加修正する。
+          既存の本番データ、認証、RLS、会社別分離、LINE設定、Worker binding/secretは維持する。
+
+          デプロイ候補は既存コードへ適用する patch_sources.py と同梱差分で構成する。実ソースの再取得・差分照合・バックアップ必須。
+          旧Workerへの直接認証経路を防ぐため、既存アダプターとWorker間だけの共有Secretを必要とする。値はこのZIP・GitHub・ログに保存しない。
+          既存全呼出し元、旧URL互換性、既存スタッフ認証整合性を確認してから導入判断。
+          承認が必要な変更: DB関数2件、既存Edge Function/Workerの認証境界、スタッフ認証発行/失効。
+          本番反映は承認後。SQL・Worker・Edge Function・HTMLの手順を分離し、各段階でロールバックを準備する。
+          DISPOSAL_R4_FILE_8_EOF
+          python "$D/patch_sources.py" --owner owner.html --staff staff.html --out "$D/candidate"
+          test "$(git hash-object owner-demo.html)" = "5311b66d34b34372c9f03904728d4b36a68fc90c"
+          python - "$D/candidate" <<'PY_SYNTAX'
+          import re,sys,subprocess,tempfile
+          from pathlib import Path
+          for path in Path(sys.argv[1]).glob('*.html'):
+              for i,js in enumerate(re.findall(r'<script\b[^>]*>([\s\S]*?)</script>',path.read_text(),flags=re.I)):
+                  if js.strip():
+                      with tempfile.NamedTemporaryFile(suffix='.js',mode='w',encoding='utf8') as t:
+                          t.write(js);t.flush();subprocess.run(['node','--check',t.name],check=True)
+          print('PASS candidate HTML script syntax; independent DEMO unchanged')
+          PY_SYNTAX
+          node "$D/qa-api.cjs"
+          git diff --exit-code
+      - name: Isolated PostgreSQL settings and credential tests
+        shell: bash
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          D="$RUNNER_TEMP/disposal-r4-review"
+          for f in qa-fixture.sql owner-settings-r4.sql qa-db.sql; do
+            docker exec -i "$PG_CONTAINER" psql -X -U postgres -d postgres -v ON_ERROR_STOP=1 < "$D/$f"
+          done
+      - name: Install isolated browser QA dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/disposal-r4-qa" --no-audit --no-fund playwright@1.56.1
+          "$RUNNER_TEMP/disposal-r4-qa/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Mock owner settings browser QA
+        shell: bash
+        run: |
+          set -euo pipefail
+          export R4_CANDIDATE="$RUNNER_TEMP/disposal-r4-review/candidate"
+          export NODE_PATH="$RUNNER_TEMP/disposal-r4-qa/node_modules"
+          node "$RUNNER_TEMP/disposal-r4-review/qa-browser.cjs"
+          git diff --exit-code
+      - name: Upload validated review candidate only
+        uses: actions/upload-artifact@v4
+        with:
+          name: DPRO_DISPOSAL_R4_REVIEW_NOT_FOR_DEPLOY
+          path: ${{ runner.temp }}/disposal-r4-review/
+          if-no-files-found: error
+          retention-days: 7
