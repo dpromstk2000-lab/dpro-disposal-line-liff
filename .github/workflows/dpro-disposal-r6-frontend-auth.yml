@@ -85,6 +85,9 @@ jobs:
           const fs = require('node:fs');
           const vm = require('node:vm');
           const assert = require('node:assert/strict');
+          const { URL, URLSearchParams } = require('node:url');
+          assert.equal(typeof Headers, 'function', 'Node Fetch Headers required');
+          assert.equal(typeof Request, 'function', 'Node Fetch Request required');
           const config = fs.readFileSync('config.js','utf8');
           const owner = fs.readFileSync('owner.html','utf8');
           const index = fs.readFileSync('index.html','utf8');
@@ -110,7 +113,7 @@ jobs:
             let code=bridge.replace('COMPANY_CODE: "dpro_disposal_demo"','COMPANY_CODE: "r6_isolated_tenant"');
             if(liff)code=code.replace('LIFF_ID: ""','LIFF_ID: "mock-liff-id"');
             const document={getElementById:()=>null};
-            vm.runInNewContext(code,{window:win,document,sessionStorage,URL,Headers,Request,console});
+            vm.runInNewContext(code,{window:win,document,sessionStorage,URL,URLSearchParams,Headers,Request,console});
             return {win,store,calls,api:win.DPRO_DISPOSAL_CONFIG.API_BASE};
           }
           (async()=>{
@@ -150,7 +153,7 @@ jobs:
             pass(prefillCalls.length===1,'unconfigured LIFF skips customer lookup');
             pass(!index.includes('state.lineUserId')&&!index.includes('resolveLineId()'),'no URL-driven identity in intake page');
             console.log('TOTAL R6 FRONTEND MOCK QA PASS',count);
-          })().catch(e=>{console.error(e.message);process.exit(1);});
+          })().catch(e=>{console.error(e.stack||e.message);process.exit(1);});
           DPRO_R6_QA_EOF
           python "$TMP/patch.py"
           node "$TMP/qa.cjs"
