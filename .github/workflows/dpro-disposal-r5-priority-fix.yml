@@ -1,0 +1,169 @@
+name: DPRO DISPOSAL R5 priority queue correction
+permissions:
+  contents: write
+  pages: write
+concurrency:
+  group: disposal-business-r5
+  cancel-in-progress: false
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: main
+        fetch-depth: 0
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+    - name: Install isolated browser QA
+      run: |
+        python -m pip install playwright==1.51.0 pypdf==5.4.0
+        python -m playwright install --with-deps chromium
+    - name: Verify exact R5 source and fix priority list
+      run: |
+        mkdir -p /tmp/disposal-r5
+        python - <<'PATCH'
+        from pathlib import Path
+        import subprocess,re,hashlib
+        old="const priority=[...state.cases].sort((a,b)=>{const pa=a.status==='cancel_requested'?0:a.next_action_at?1:2,pb=b.status==='cancel_requested'?0:b.next_action_at?1:2;return pa-pb||String(a.next_action_at||'').localeCompare(String(b.next_action_at||''))}).slice(0,6);"
+        new="const priority=state.cases.filter(r5Pending).sort((a,b)=>{const rank=c=>r5Due(c)?0:c.status==='cancel_requested'?1:c.next_action_at?2:3;return rank(a)-rank(b)||String(a.next_action_at||'9999').localeCompare(String(b.next_action_at||'9999'))}).slice(0,6);"
+        lock={'owner.html': '1ba1bb9a5aa7bf3a280f44c483e72e04849b372d', 'owner-demo.html': 'eea99f7845b5b351dfa7b12b70d8c993cf8e425b'}
+        root=Path('/tmp/disposal-r5'); (root/'out').mkdir(parents=True,exist_ok=True)
+        for name,sha in lock.items():
+         b=Path(name).read_bytes(); assert hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()==sha,'STOP: changed '+name
+         s=b.decode();assert s.count(old)==1; s=s.replace(old,new,1)
+         (root/'out'/name).write_text(s,encoding='utf-8',newline='\n')
+         for i,js in enumerate(re.findall(r'<script\b[^>]*>(.*?)</script>',s,re.S)):
+          if js.strip():
+           p=root/(name+str(i)+'.js');p.write_text(js);subprocess.run(['node','--check',str(p)],check=True)
+        print('PASS exact R5 base, priority filter, JS syntax')
+        PATCH
+        cat > /tmp/disposal-r5/qa.py <<'QA'
+        from playwright.sync_api import sync_playwright
+        from pathlib import Path
+        from datetime import datetime,timedelta
+        from zoneinfo import ZoneInfo
+        import threading,http.server, functools, json
+        root=Path(__file__).parent/'out'
+        server=http.server.ThreadingHTTPServer(('127.0.0.1',0),functools.partial(http.server.SimpleHTTPRequestHandler,directory=str(root)))
+        threading.Thread(target=server.serve_forever,daemon=True).start(); url=f'http://127.0.0.1:{server.server_port}'
+        count=0
+        def ck(v,name):
+         global count
+         assert v,name
+         count+=1
+        with sync_playwright() as p:
+         b=p.chromium.launch(args=['--no-sandbox'])
+         for width in [1440,768,390]:
+          c=b.new_context(viewport={'width':width,'height':900},timezone_id='Asia/Tokyo');pg=c.new_page(); errs=[];external=[]
+          pg.on('pageerror',lambda e:errs.append(str(e)));pg.on('dialog',lambda d:d.accept())
+          def route(r):
+           if r.request.url.startswith(url):r.continue_()
+           else: external.append(r.request.url);r.abort()
+          pg.route('**/*',route);pg.goto(url+'/owner-demo.html');pg.locator('#adminCode').fill('1234');pg.locator('#loginBtn').click();pg.locator('#view-dashboard').wait_for(state='visible');ck(pg.locator('#r5Due').inner_text()!='0','overdue');ck(pg.locator('.kpi').count()>=9,'cards');ck('DS-DEMO-000004' not in pg.locator('#priorityList').inner_text(),'settled excluded');ck(pg.locator('#priorityList .case-row').count()==5,'pending count');ck('DS-DEMO-000003' in pg.locator('#priorityList .case-row').first.inner_text(),'overdue first')
+          for view in ['estimates','dispatch','deadlines','settlement','documents','analysis','settings','staff-management','calendar']:
+           pg.locator(f'#nav [data-view="{view}"]').click();ck(pg.locator('#view-'+view).is_visible(),view);ck(pg.evaluate('document.documentElement.scrollWidth<=innerWidth+2'),f'overflow {view} {width}')
+          pg.locator('#nav [data-view="estimates"]').click();pg.locator('#r5-body-estimates button').filter(has_text='見積を開く').first.click();pg.locator('#saveEstimateBtn').wait_for(state='visible');pg.locator('#lineEditor .line-price').first.fill('70000');pg.locator('#saveEstimateBtn').click();ck(pg.locator('#lineEditor .line-price').first.input_value()=='70000','estimate saved');pg.locator('#drawerClose').click();ck('105,800円' in pg.locator('#r5-body-estimates').inner_text(),'estimate listing update')
+          pg.locator('#nav [data-view="settlement"]').click();row=pg.locator('#r5-body-settlement tr').filter(has_text='DS-DEMO-000003');row.get_by_text('精算を開く').click();pg.locator('#payStatus').select_option('paid');pg.locator('#payPaid').fill('28000');pg.locator('#payMethod').select_option('cash');pg.locator('#savePaymentBtn').click();ck(pg.locator('#payPaid').input_value()=='28000','payment saved');pg.locator('#drawerClose').click();ck('0円' in row.inner_text(),'zero outstanding')
+          pg.locator('#nav [data-view="documents"]').click();row=pg.locator('#r5-body-documents tr').filter(has_text='DS-DEMO-000003');row.get_by_text('帳票を選ぶ').click();pg.locator('#r5-doc-preview').get_by_role('button',name='領収書').click();ck('28,000円' in pg.locator('#r5-print').inner_text(),'receipt amount');ck('下書き' in pg.locator('#r5-print').inner_text(),'draft label');ck(pg.locator('#r5PrintBtn').is_visible(),'print button');
+          if width==1440:pg.pdf(path=str(root.parent/'qa_receipt.pdf'),prefer_css_page_size=True)
+          pg.locator('#nav [data-view="dispatch"]').click();pg.locator('#r5-body-dispatch tr').filter(has_text='DS-DEMO-000005').get_by_text('予定を開く').click();tom=datetime.now(ZoneInfo('Asia/Tokyo')).date()+timedelta(days=1)
+          while tom.weekday()==6:tom+=timedelta(days=1)
+          pg.locator('#aStart').fill(str(tom)+'T10:00');pg.locator('#aEnd').fill(str(tom)+'T11:00');pg.locator('#aVehicle').fill('QA車両');pg.locator('#saveAppointmentBtn').click();ck('QA車両' in pg.locator('[data-panel="appointment"]').inner_text(),'appointment saved');pg.locator('#drawerClose').click()
+          pg.locator('#nav [data-view="analysis"]').click();pg.screenshot(path=str(root.parent/f'qa-analysis-{width}.png'),full_page=True);ck('取得済み・当月入金済み額' in pg.locator('#r5-body-analysis').inner_text(),'analysis');
+          with pg.expect_download() as dw:pg.get_by_role('button',name='集計CSVを出力').click()
+          ck(dw.value.suggested_filename.endswith('.csv'),'csv');
+          pg.reload();pg.locator('#adminCode').fill('1234');pg.locator('#loginBtn').click();pg.locator('#view-dashboard').wait_for(state='visible');pg.locator('#nav [data-view="settlement"]').click();ck('18,000円' in pg.locator('#r5-body-settlement tr').filter(has_text='DS-DEMO-000003').inner_text(),'reset');ck(not errs,errs);ck(not external,external);c.close();print('DEMO PASS',width,count,flush=True)
+         b.close()
+        server.shutdown();print('PASS',count)
+        QA
+        cat > /tmp/disposal-r5/qa_owner.py <<'QAO'
+        from pathlib import Path
+        from playwright.sync_api import sync_playwright
+        import os,json
+        root=Path(__file__).parent/'out'
+        source=(root/'owner.html').read_text()
+        # Isolate all API calls in a mock. No real API / credential used.
+        mock='''<script>
+        window.DPRO_DISPOSAL_CONFIG={API_BASE:'https://cbknucemarcpbscirzyv.supabase.co/functions/v1/dpro-disposal-control-adapter',COMPANY_CODE:'qa-r5'};
+        const qaStore=new Map();Object.defineProperty(window,'sessionStorage',{value:{getItem:k=>qaStore.get(k)||null,setItem:(k,v)=>qaStore.set(k,String(v)),removeItem:k=>qaStore.delete(k)}});
+        window.qaCalls=[];const d=new Date().toISOString(),company={company_code:'qa-r5',company_name:'QA架空会社',phone:'000-0000-0000',address:'架空',default_slot_minutes:30},settings={settings_version:1,booking_days_ahead:60,min_lead_hours:12,business_hours:{mon:['09:00','18:00']},closed_dates:[],service_areas:['QA']},staff=[];
+        const record={id:'qa-case1',case_no:'QA-001',title:'架空案件',service_type:'junk_removal',status:'completed',created_at:d,updated_at:d,completed_at:d,next_action:'精算確認',next_action_at:'2020-01-01T00:00:00Z',disposal_customers:{customer_name:'架空顧客'}};
+        const detail={...record,disposal_estimates:[{id:'qa-e',estimate_no:'QA-E',status:'accepted',subtotal:10000,tax_amount:1000,total_amount:11000,created_at:d,disposal_estimate_lines:[{item_name:'回収費',quantity:1,unit_price:10000,amount:10000}]}],disposal_payments:[{id:'qa-p',payment_status:'unpaid',billed_amount:11000,paid_amount:0,created_at:d}],disposal_appointments:[],disposal_items:[],disposal_progress_reports:[],disposal_photos:[],disposal_messages:[]};
+        window.fetch=async (url,opt={})=>{const u=new URL(url),p=u.pathname.split('/dpro-disposal-control-adapter')[1],method=opt.method||'GET';qaCalls.push([p,method]);let body;if(method!=='GET')return new Response(JSON.stringify({ok:false,message:'QA read-only'}),{status:403});if(p==='/api/public/config')body={ok:true,company,settings,staff};else if(p==='/api/admin/dashboard')body={ok:true,company,kpis:{open_cases:1,today_appointments:0,payment_waiting:1},by_status:{completed:1}};else if(p==='/api/admin/cases')body={ok:true,cases:[record]};else if(p==='/api/admin/day')body={ok:true,appointments:[],staff};else if(p==='/api/admin/case')body={ok:true,case:detail};else if(p==='/api/admin/owner-settings-r4')body={ok:true,capability:'owner-settings-r4',company,settings,staff};else return new Response(JSON.stringify({ok:false,message:'QA unknown route'}),{status:404});return new Response(JSON.stringify(body),{status:200});};
+        </script>'''
+        source=source.replace('<script src="config.js"></script>',mock,1)
+        count=0
+        def ck(v,name):
+         global count
+         assert v,name
+         count+=1
+        with sync_playwright() as p:
+         opts={'args':['--no-sandbox']};
+         if os.getenv('R5_BROWSER'):opts['executable_path']=os.environ['R5_BROWSER']
+         b=p.chromium.launch(**opts)
+         for width in [1440,768,390]:
+          ctx=b.new_context(viewport={'width':width,'height':900},timezone_id='Asia/Tokyo');page=ctx.new_page();errors=[];external=[];page.on('pageerror',lambda e:errors.append(str(e)));page.route('**/*',lambda r:(external.append(r.request.url),r.abort()));page.set_content(source);page.locator('#adminCode').fill('qa-code');page.locator('#loginBtn').click();page.locator('#view-dashboard').wait_for(state='visible');ck(page.locator('#r5Due').inner_text()=='1','deadline count');
+          for name in ['estimates','dispatch','deadlines','settlement','documents','analysis']:
+           page.locator(f'#nav [data-view="{name}"]').click();ck(page.locator('#view-'+name).is_visible(),name);ck(page.evaluate('document.documentElement.scrollWidth<=innerWidth+2'),'overflow '+name)
+          page.locator('#nav [data-view="settlement"]').click();ck('未取得' in page.locator('#r5-body-settlement').inner_text(),'unknown amount');page.get_by_role('button',name='明細を取得（最大20件）').click();page.get_by_text('11,000円',exact=True).first.wait_for(state='visible');ck('11,000円' in page.locator('#r5-body-settlement').inner_text(),'fetched amount');
+          page.locator('#nav [data-view="documents"]').click();page.get_by_role('button',name='帳票を選ぶ').click();page.locator('#r5-doc-preview').get_by_role('button',name='見積書').click();ck('11,000円' in page.locator('#r5-print').inner_text(),'estimate preview');ck(page.locator('#r5-doc-preview').get_by_role('button',name='領収書').is_disabled(),'unpaid receipt disabled');
+          page.locator('#nav [data-view="settings"]').click();page.locator('#dsSettingsSave').wait_for(state='visible');ck(page.locator('#dsSettingsSave').is_enabled(),'R4 settings preserved');ck(all(x[1]=='GET' for x in page.evaluate('qaCalls')),'no write');ck(not external,external);ck(not errors,errors);ctx.close();print('OWNER MOCK PASS',width,count,flush=True)
+         b.close()
+        print('PASS',count)
+        QAO
+    - name: Browser operation QA - isolated demo and mocked owner
+      run: |
+        set -o pipefail
+        python /tmp/disposal-r5/qa.py | tee /tmp/disposal-r5/demo-qa.log
+        python /tmp/disposal-r5/qa_owner.py | tee /tmp/disposal-r5/owner-qa.log
+        python - <<'PDF_CHECK'
+        from pypdf import PdfReader
+        r=PdfReader('/tmp/disposal-r5/qa_receipt.pdf')
+        assert len(r.pages)==1
+        p=r.pages[0]; assert abs(float(p.mediabox.width)-595)<3 and abs(float(p.mediabox.height)-842)<3
+        print('A4 receipt preview PASS')
+        PDF_CHECK
+    - name: Publish checked HTML only (no force push)
+      run: |
+        set -euo pipefail
+        git fetch origin main
+        git diff --quiet HEAD origin/main -- owner.html owner-demo.html config.js staff.html || { echo 'STOP: related source changed'; exit 1; }
+        cp /tmp/disposal-r5/out/owner.html /tmp/disposal-r5/out/owner-demo.html .
+        git diff --check
+        git add -- owner.html owner-demo.html
+        python - <<'SCOPE'
+        import subprocess
+        assert set(subprocess.check_output(['git','diff','--cached','--name-only'],text=True).splitlines())=={'owner.html','owner-demo.html'}
+        SCOPE
+        git config user.name 'github-actions[bot]'
+        git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+        git commit -m 'DISPOSAL R5: exclude closed cases from priority queue'
+        git rebase origin/main
+        git push origin HEAD:main
+    - name: Save QA evidence
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: disposal-r5-priority-qa
+        path: |
+          /tmp/disposal-r5/*-qa.log
+          /tmp/disposal-r5/qa_receipt.pdf
+          /tmp/disposal-r5/qa-analysis-*.png
+        if-no-files-found: ignore
+    - name: Request Pages publication
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh api -X POST repos/${{ github.repository }}/pages/builds || echo 'Check Pages publication separately'
+'on':
+  push:
+    branches:
+    - main
+    paths:
+    - .github/workflows/dpro-disposal-r5-priority-fix.yml
+  workflow_dispatch: null
