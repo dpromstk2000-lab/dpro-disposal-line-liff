@@ -1,0 +1,133 @@
+name: DPRO DISPOSAL R5 feature card demo routes
+'on':
+  push:
+    branches:
+    - main
+    paths:
+    - .github/workflows/dpro-disposal-r5-card-demo.yml
+  workflow_dispatch: null
+permissions:
+  contents: write
+  pages: write
+concurrency:
+  group: disposal-business-r5
+  cancel-in-progress: false
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: main
+        fetch-depth: 0
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+    - name: Install browser QA
+      run: |
+        python -m pip install playwright==1.51.0
+        python -m playwright install --with-deps chromium
+    - name: Patch exact isolated DEMO only
+      run: |
+        set -euo pipefail
+        cat > /tmp/disposal-card-patch.py <<'PATCH_DEMO'
+        from pathlib import Path
+        import hashlib, re, subprocess
+        p=Path('owner-demo.html'); b=p.read_bytes();assert hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()=='ad460c2bbbe0b196ea346b4a771e29d7a3d7e049','STOP: source changed'
+        s=b.decode();
+        def once(a,b):
+         global s
+         assert s.count(a)==1,a
+         s=s.replace(a,b,1)
+        once("const qs=new URLSearchParams(location.search); const IS_DEMO=true;", """const qs=new URLSearchParams(location.search); const IS_DEMO=true;
+              // DPRO DISPOSAL: allowlisted isolated-DEMO entry only.
+              const cardRoutes=new Map([['cases','案件管理'],['estimates','見積・契約管理'],['calendar','訪問・作業カレンダー'],['dispatch','現場・配車管理'],['deadlines','未対応・期限管理'],['settlement','入金・精算管理'],['documents','帳票・PDF'],['analysis','売上・経営分析'],['settings','事業者設定'],['staff-management','スタッフ管理'],['photo-review','写真付き相談の確認'],['progress-review','現場進捗'],['report-review','お客様への報告']]);
+              const requestedCard=qs.get('view');let cardTarget=cardRoutes.has(requestedCard)?requestedCard:null;
+              async function openCardTarget(){const target=cardTarget;cardTarget=null;if(!target){switchView('dashboard');return}const tabs={'photo-review':'photos','progress-review':'status','report-review':'report'};if(Object.hasOwn(tabs,target)){switchView('cases');const sample=state.cases.find(c=>c.case_no==='DS-DEMO-000001');if(sample){await r5Select(sample,tabs[target]);}return}switchView(target);}
+              function cardEntryLabel(){if(!cardTarget)return;const n=document.createElement('p');n.id='cardEntryNotice';n.textContent='体験する機能：'+cardRoutes.get(cardTarget)+'（公開DEMO・架空データ）';n.style.cssText='font-weight:700;color:#164c46;margin:12px 0';$('loginBtn').before(n);$('loginBtn').textContent='この機能を体験する';}
+        """)
+        once("renderAll();renderDay();renderTodayPreview();switchView('dashboard')}","renderAll();renderDay();renderTodayPreview();await openCardTarget()}")
+        once("function logout(){r5Generation++", "function logout(){cardTarget=null;$('cardEntryNotice')?.remove();$('loginBtn').textContent='管理画面を開く';r5Generation++")
+        once('init();disposalKpiInit();dsInit();r5Init();','init();disposalKpiInit();dsInit();r5Init();cardEntryLabel();')
+        # remove temporary login target label once entered; normal logout already resets.
+        assert 'connect-src \'none\'' in s
+        p.write_text(s,encoding='utf-8',newline='\n')
+        for i,js in enumerate(re.findall(r'<script\b[^>]*>(.*?)</script>',s,re.S)):
+         if js.strip():
+          f=Path('/tmp')/('disposal-card-demo-'+str(i)+'.js');f.write_text(js);subprocess.run(['node','--check',str(f)],check=True)
+        print('PASS demo patch and syntax')
+        PATCH_DEMO
+        python /tmp/disposal-card-patch.py
+        test "$(git hash-object owner-demo.html)" = 'd2acede42af94849ec63c88c62fed1f4d6abc480'
+        git diff --check
+        cat > /tmp/disposal-card-qa.py <<'QA_DEMO'
+        from pathlib import Path
+        from playwright.sync_api import sync_playwright
+        import os, json
+        from urllib.parse import urlencode
+        source=Path('owner-demo.html').read_text(); targets={'cases':'cases','estimates':'estimates','calendar':'calendar','dispatch':'dispatch','deadlines':'deadlines','settlement':'settlement','documents':'documents','analysis':'analysis','settings':'settings','staff-management':'staff-management','photo-review':'cases','progress-review':'cases','report-review':'cases'};tabs={'photo-review':'photos','progress-review':'status','report-review':'report'}
+        count=0
+        with sync_playwright() as p:
+         opts={'args':['--no-sandbox']}
+         if os.getenv('LOCAL_CHROMIUM'):opts['executable_path']=os.environ['LOCAL_CHROMIUM']
+         b=p.chromium.launch(**opts)
+         for width in [1440,768,390]:
+          ctx=b.new_context(viewport={'width':width,'height':900},timezone_id='Asia/Tokyo'); page=ctx.new_page(); errors=[]; external=[]
+          page.on('pageerror',lambda e:errors.append(str(e)))
+          # Serve only the exact isolated HTML via an intercepted URL; reject other network requests.
+          def route(r):
+           if r.request.is_navigation_request() and r.request.url.startswith('https://isolated-demo.invalid/owner-demo.html'):r.fulfill(status=200,content_type='text/html; charset=utf-8',body=source)
+           else:external.append(r.request.url);r.abort()
+          page.route('**/*',route)
+          def navigate(key):
+           if os.getenv('LOCAL_CHROMIUM'):
+            # local restricted-browser check: substitute only the URL input expression.
+            page.set_content(source.replace('new URLSearchParams(location.search)', 'new URLSearchParams('+json.dumps(urlencode({'view':key}))+')',1))
+           else:page.goto('https://isolated-demo.invalid/owner-demo.html?'+urlencode({'view':key}))
+          for key,view in targets.items():
+           navigate(key);page.locator('#cardEntryNotice').wait_for(state='visible');assert page.locator('#adminCode').input_value()=='1234';page.locator('#loginBtn').click();page.locator('#view-'+view).wait_for(state='visible');count+=1
+           if key in tabs:
+            page.locator('[data-panel="'+tabs[key]+'"]').wait_for(state='visible');assert 'show' in page.locator('#caseDrawer').get_attribute('class');page.locator('#drawerClose').click();count+=1
+           assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+2'),(key,width);count+=1
+          for key in ['constructor','__proto__','https://example.com','dashboard','']:
+           navigate(key);assert page.locator('#cardEntryNotice').count()==0;page.locator('#adminCode').fill('9999');page.locator('#loginBtn').click();assert page.locator('#loginView').is_visible();page.locator('#adminCode').fill('1234');page.locator('#loginBtn').click();page.locator('#view-dashboard').wait_for(state='visible');count+=1
+          assert not errors,errors;assert not external,external;count+=2;ctx.close();print('PASS',width,count,flush=True)
+         b.close()
+        print('TOTAL PASS',count)
+        QA_DEMO
+    - name: Browser QA all card targets and invalid URL handling
+      run: |
+        set -o pipefail
+        python /tmp/disposal-card-qa.py | tee /tmp/disposal-card-qa.log
+    - name: Publish tested isolated DEMO only
+      run: |
+        set -euo pipefail
+        git fetch origin main
+        git diff --quiet HEAD origin/main -- owner-demo.html owner.html config.js staff.html || { echo 'STOP: related source changed'; exit 1; }
+        git diff --check
+        git add -- owner-demo.html
+        python - <<'SCOPE'
+        import subprocess
+        assert set(subprocess.check_output(['git','diff','--cached','--name-only'],text=True).splitlines())==set(['owner-demo.html'])
+        SCOPE
+        git config user.name 'github-actions[bot]'
+        git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+        git commit -m 'DISPOSAL R5: allowlisted feature card DEMO entry'
+        git rebase origin/main
+        git push origin HEAD:main
+    - name: Save QA evidence
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: disposal-r5-card-demo-qa
+        path: /tmp/disposal-card-qa.log
+        if-no-files-found: ignore
+    - name: Request Pages publication
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        gh api -X POST repos/${{ github.repository }}/pages/builds || echo 'Check Pages publication separately'
