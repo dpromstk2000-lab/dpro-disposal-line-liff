@@ -113,14 +113,19 @@ window.DPRO_DISPOSAL_CONFIG = Object.freeze({
     const contentType = String(headers.get("content-type") || "").toLowerCase();
     if (typeof next.body === "string" && contentType.includes("application/json")) { try { next.body = JSON.stringify(scrubJsonBody(JSON.parse(next.body))); } catch (_) {} }
     const idToken = await lineIdToken(); if (idToken) headers.set("X-Line-ID-Token", idToken);
-    if (url.pathname.includes("/api/admin/")) {
+    const r6OwnerIntake = ROLE !== "public" && url.pathname.endsWith("/api/public/cases") && String(next.method || (resource instanceof Request ? resource.method : "GET")).toUpperCase() === "POST";
+    const r6SecureRoute = url.pathname.includes("/api/admin/") || r6OwnerIntake;
+    if (r6SecureRoute) {
       let token = sessionToken();
       const rawAdmin = String(headers.get("x-admin-code") || "").trim();
       if (!token && rawAdmin && ROLE !== "public") token = await secureLogin(rawAdmin);
       if (token) { headers.delete("x-admin-code"); headers.set("authorization", "Bearer " + token); }
+      else if (r6OwnerIntake && !IS_DEMO) throw new Error("管理者ログインを確認してください。");
     }
     next.headers = headers;
-    return RAW_FETCH(url.toString(), next);
+    const r6Response = await RAW_FETCH(url.toString(), next);
+    if (r6SecureRoute && r6Response.status === 401) sessionStorage.removeItem(SESSION_KEY);
+    return r6Response;
   };
 
   function injectStaffCodeField() {
