@@ -1,0 +1,176 @@
+name: DPRO DISPOSAL R6 frontend authentication bridge QA and publish
+on:
+  push:
+    paths:
+      - '.github/workflows/dpro-disposal-r6-frontend-auth.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+  pages: write
+concurrency:
+  group: disposal-r6-frontend-main
+  cancel-in-progress: false
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Exact source patch and isolated frontend mock QA
+        shell: bash
+        run: |
+          set -euo pipefail
+          TMP="$(mktemp -d)"
+          cat > "$TMP/patch.py" <<'DPRO_R6_PATCH_EOF'
+          from pathlib import Path
+          import subprocess
+
+          expected = {
+              'config.js': '7603977375106668654e28b1a2ac830e9e25175c',
+              'owner.html': '56dab24c11878d65a4cece398538e14318d91ccc',
+              'index.html': 'eb73407273a557652a4121f2c944563495e86f20',
+          }
+          for path, sha in expected.items():
+              actual = subprocess.check_output(['git','hash-object',path],text=True).strip()
+              if actual != sha:
+                  raise RuntimeError(f'STOP: {path} changed; review the latest source before publishing ({actual}).')
+
+          def once(s, a, b):
+              if s.count(a) != 1:
+                  raise RuntimeError('STOP: unexpected source anchor: '+a[:90])
+              return s.replace(a,b,1)
+
+          def read(p):
+              return Path(p).read_bytes().decode('utf-8')
+
+          def write(p,s):
+              Path(p).write_bytes(s.encode('utf-8'))
+
+          c = read('config.js')
+          c = once(c, '    if (url.pathname.includes("/api/admin/")) {', '''    const r6OwnerIntake = ROLE !== "public" && url.pathname.endsWith("/api/public/cases") && String(next.method || (resource instanceof Request ? resource.method : "GET")).toUpperCase() === "POST";
+              const r6SecureRoute = url.pathname.includes("/api/admin/") || r6OwnerIntake;
+              if (r6SecureRoute) {''')
+          c = once(c, '      if (token) { headers.delete("x-admin-code"); headers.set("authorization", "Bearer " + token); }', '''      if (token) { headers.delete("x-admin-code"); headers.set("authorization", "Bearer " + token); }
+                else if (r6OwnerIntake && !IS_DEMO) throw new Error("管理者ログインを確認してください。");''')
+          c = once(c, '    return RAW_FETCH(url.toString(), next);', '''    const r6Response = await RAW_FETCH(url.toString(), next);
+              if (r6SecureRoute && r6Response.status === 401) sessionStorage.removeItem(SESSION_KEY);
+              return r6Response;''')
+          o = read('owner.html')
+          o = once(o, "intake_channel:$('intakeChannel').value,customer:{customer_name:name", "intake_channel:$('intakeChannel').value,customer_id:state.intakeCustomer?.id||undefined,customer:{customer_name:name")
+          old = "sessionStorage.setItem('dpro_disposal_admin',code);"
+          if o.count(old) != 2:
+              raise RuntimeError('STOP: unexpected owner credential-storage anchors')
+          o = o.replace(old,"if(COMPANY==='dpro_disposal_demo')sessionStorage.setItem('dpro_disposal_admin',code);else sessionStorage.removeItem('dpro_disposal_admin');")
+          o = once(o,"const saved=sessionStorage.getItem('dpro_disposal_admin');","if(COMPANY!=='dpro_disposal_demo')sessionStorage.removeItem('dpro_disposal_admin');const saved=sessionStorage.getItem('dpro_disposal_admin');")
+          i = read('index.html')
+          i = once(i,'await loadConfig();resolveLineId();renderServices();','await loadConfig();renderServices();')
+          i = once(i,"lineUserId:'',",'')
+          i = once(i,"    function resolveLineId(){const p=new URLSearchParams(location.search);state.lineUserId=p.get('line_user_id')||CFG.DEFAULT_LINE_USER_ID||''}\n",'')
+          i = once(i,"if(!state.lineUserId)return;try{const d=await api('/api/public/returning-customer?line_user_id='+encodeURIComponent(state.lineUserId));","if(!CFG.LIFF_ID)return;try{const d=await api('/api/public/returning-customer');")
+          i = once(i,'line_user_id:state.lineUserId||undefined,','')
+          assert 'state.lineUserId' not in i
+          assert 'customer_id:state.intakeCustomer?.id||undefined' in o
+          for p,s in [('config.js',c),('owner.html',o),('index.html',i)]:
+              write(p,s)
+          print('PASS exact base blobs and scoped three-file patch')
+          DPRO_R6_PATCH_EOF
+          cat > "$TMP/qa.cjs" <<'DPRO_R6_QA_EOF'
+          'use strict';
+          const fs = require('node:fs');
+          const vm = require('node:vm');
+          const assert = require('node:assert/strict');
+          const config = fs.readFileSync('config.js','utf8');
+          const owner = fs.readFileSync('owner.html','utf8');
+          const index = fs.readFileSync('index.html','utf8');
+          let count=0;
+          const pass=(condition,label)=>{assert.ok(condition,label);count++;console.log('PASS',label);};
+          new vm.Script(config,{filename:'config.js'});
+          for (const [name,html] of [['owner.html',owner],['index.html',index]]) {
+            for(const match of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) {
+              if(match[1].trim())new vm.Script(match[1],{filename:name});
+            }
+          }
+          pass(true,'JavaScript syntax for all changed files');
+          const end=config.indexOf('/* DPRO TUTORIA');
+          assert.ok(end>0,'expected existing bridge boundary');
+          const bridge=config.slice(0,end);
+          function harness(page,{token='',liff=false,status=200}={}){
+            const store=new Map();
+            if(token)store.set('dpro_disposal_owner_session',token);
+            const sessionStorage={getItem:k=>store.get(k)||null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};
+            const calls=[];
+            const win={location:{pathname:'/'+page,search:'',href:'https://example.test/'+page},fetch:async(url,opts)=>{calls.push({url,opts});return {status,ok:status===200,json:async()=>({ok:true})};},addEventListener:()=>{},setTimeout:()=>{}};
+            if(liff)win.liff={init:async()=>{},isLoggedIn:()=>true,getIDToken:()=> 'mock-verified-token'};
+            let code=bridge.replace('COMPANY_CODE: "dpro_disposal_demo"','COMPANY_CODE: "r6_isolated_tenant"');
+            if(liff)code=code.replace('LIFF_ID: ""','LIFF_ID: "mock-liff-id"');
+            const document={getElementById:()=>null};
+            vm.runInNewContext(code,{window:win,document,sessionStorage,URL,Headers,Request,console});
+            return {win,store,calls,api:win.DPRO_DISPOSAL_CONFIG.API_BASE};
+          }
+          (async()=>{
+            let h=harness('owner.html',{token:'mock-owner-session'});
+            await h.win.fetch(h.api+'/api/public/cases?company_code=r6_isolated_tenant',{method:'POST',headers:{'content-type':'application/json','x-admin-code':'do-not-forward'},body:JSON.stringify({customer_id:'selected',customer:{phone:'090-0000-0000'}})});
+            let x=h.calls.at(-1);let b=JSON.parse(x.opts.body);
+            pass(x.opts.headers.get('authorization')==='Bearer mock-owner-session','owner intake bearer');
+            pass(x.opts.headers.get('x-admin-code')===null,'owner intake raw code removed');
+            pass(b.customer_id==='selected'&&b.customer.phone==='09000000000','selected customer and phone retained');
+            h=harness('owner.html');
+            let rejected=false;try{await h.win.fetch(h.api+'/api/public/cases',{method:'POST',headers:{'content-type':'application/json'},body:'{}'});}catch(e){rejected=/ログイン/.test(e.message)}
+            pass(rejected&&h.calls.length===0,'unauthenticated production intake blocked before request');
+            h=harness('owner.html',{token:'expired-session',status:401});
+            await h.win.fetch(h.api+'/api/public/cases',{method:'POST',headers:{'content-type':'application/json'},body:'{}'});
+            pass(!h.store.has('dpro_disposal_owner_session')&&h.calls.length===1,'401 clears expired session without retrying POST');
+            h=harness('index.html',{token:'unrelated-owner-token',liff:true});
+            await h.win.fetch(h.api+'/api/public/returning-customer?line_user_id=untrusted',{method:'GET'});
+            x=h.calls.at(-1);
+            pass(!new URL(x.url).searchParams.has('line_user_id'),'client LINE query identity stripped');
+            pass(x.opts.headers.get('x-line-id-token')==='mock-verified-token','LIFF ID token forwarded');
+            pass(x.opts.headers.get('authorization')===null,'public page does not forward owner session');
+            await h.win.fetch(h.api+'/api/public/cases',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({line_user_id:'forged',customer:{line_user_id:'forged',phone:'090-0000-0000'}})});
+            b=JSON.parse(h.calls.at(-1).opts.body);
+            pass(!('line_user_id' in b)&&!('line_user_id' in b.customer),'raw LINE body identity stripped');
+            const f=owner.split('\n').find(l=>l.includes('function intakePayload(){'));
+            assert.ok(f,'intake function');
+            const vals={intakeCustomerName:'架空顧客',intakePhone:'09000000000',intakeService:'junk_removal',intakeChannel:'phone',intakeContactMethod:'phone'};
+            const payload=new Function('state','$','normalizePhone','formatPhone','validateIntakeChoice','SERVICE_LABELS',f+'\nreturn intakePayload();')({intakeCustomer:{id:'selected-customer'}},id=>({value:vals[id]||'',checked:false}),s=>s.replace(/\D/g,''),s=>s,()=>{},{junk_removal:'不用品回収'});
+            pass(payload.customer_id==='selected-customer','owner selected customer payload');
+            pass(owner.includes("if(COMPANY!=='dpro_disposal_demo')sessionStorage.removeItem('dpro_disposal_admin');"),'production owner stored raw credential removed');
+            const prefill=index.split('\n').find(l=>l.includes('async function prefill(){'));
+            const prefillCalls=[];const els=new Map();const $=id=>{if(!els.has(id))els.set(id,{value:'',classList:{remove:()=>{}}});return els.get(id);};
+            const runPrefill=new Function('CFG','api','$',prefill+'\nreturn prefill();');
+            await runPrefill({LIFF_ID:'mock-liff-id'},async path=>{prefillCalls.push(path);return{customer:{customer_name:'架空',phone:'09000000000'}}},$);
+            pass(prefillCalls.length===1&&prefillCalls[0]==='/api/public/returning-customer'&&$('customerName').value==='架空','verified-token returning customer path');
+            await runPrefill({LIFF_ID:''},async()=>{throw Error('no LIFF must not query');},$);
+            pass(prefillCalls.length===1,'unconfigured LIFF skips customer lookup');
+            pass(!index.includes('state.lineUserId')&&!index.includes('resolveLineId()'),'no URL-driven identity in intake page');
+            console.log('TOTAL R6 FRONTEND MOCK QA PASS',count);
+          })().catch(e=>{console.error(e.message);process.exit(1);});
+          DPRO_R6_QA_EOF
+          python "$TMP/patch.py"
+          node "$TMP/qa.cjs"
+          git diff --check
+          EXPECTED=$(printf '%s\n' config.js index.html owner.html)
+          ACTUAL=$(git diff --name-only | sort)
+          test "$ACTUAL" = "$EXPECTED"
+      - name: Publish tested frontend only
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" || { echo 'STOP: concurrent update; re-run review against latest main.'; exit 1; }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- config.js owner.html index.html
+          git diff --cached --check
+          git commit -m "DPRO DISPOSAL R6: secure intake and verified LINE customer lookup"
+          git push origin HEAD:main
+      - name: Request Pages publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X POST repos/${{ github.repository }}/pages/builds || echo 'Check Pages publication separately.'
