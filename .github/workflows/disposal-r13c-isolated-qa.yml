@@ -1,0 +1,121 @@
+name: DPRO DISPOSAL R13C isolated browser QA
+on:
+  push:
+    branches: [main, disposal-r13c-qa]
+    paths:
+      - 'owner.html'
+      - 'owner-demo.html'
+      - 'staff.html'
+      - 'member.html'
+      - 'index.html'
+      - 'guide-center.html'
+      - 'disposal-support-*.js'
+      - 'disposal-support-*.html'
+      - 'dpro-tutorial-r3.js'
+      - '.github/workflows/disposal-r13c-isolated-qa.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qa:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install browser and PDF tools
+        run: |
+          python -m pip install playwright pymupdf
+          python -m playwright install --with-deps chromium
+          sudo apt-get update -qq
+          sudo apt-get install -y fonts-noto-cjk
+      - name: Isolated QA (no business network or deploy)
+        shell: bash
+        run: |
+          mkdir -p qa-r13c
+          git rev-parse HEAD > qa-r13c/source-sha.txt
+          cat > /tmp/disposal-r13c-qa.py <<'PYQA'
+          from playwright.sync_api import sync_playwright
+          from pathlib import Path
+          import subprocess,sys,time,json,re,os,traceback
+          import pymupdf as fitz
+          root=Path(sys.argv[1] if len(sys.argv)>1 else '/tmp/disposal/dpro-disposal-line-liff-main');out=Path(sys.argv[2] if len(sys.argv)>2 else '/tmp/disposal_evidence');out.mkdir(parents=True,exist_ok=True)
+          server=subprocess.Popen([sys.executable,'-m','http.server','8765','--bind','127.0.0.1','--directory',str(root)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL);time.sleep(.4)
+          base='http://127.0.0.1:8765/';results=[];blocked=[];writes=[];errors=[]
+          def check(name,fn):
+           try:r=fn();results.append([name,'PASS',r]);print('PASS',name,r,flush=True)
+           except Exception as e:
+            detail=traceback.format_exc();results.append([name,'FAIL',detail]);print('FAIL',name,detail,flush=True)
+          try:
+           with sync_playwright() as pw:
+            exe='/usr/bin/chromium' if Path('/usr/bin/chromium').exists() else None;b=pw.chromium.launch(executable_path=exe,args=['--no-sandbox']);ctx=b.new_context(has_touch=True)
+            def route(r):
+             if r.request.method not in ['GET','HEAD','OPTIONS']:writes.append(r.request.method);r.abort();return
+             if not r.request.url.startswith(base):blocked.append(r.request.url.split('?')[0]);r.abort();return
+             r.continue_()
+            ctx.route('**/*',route);ctx.on('page',lambda p:p.on('pageerror',lambda e:errors.append(str(e))));p=ctx.new_page();p.set_default_timeout(2200)
+            def login(w):
+             p.set_viewport_size({'width':w,'height':900 if w>=768 else 740});p.goto(base+'owner-demo.html');p.locator('#adminCode').fill('1234');p.locator('#loginBtn').click();p.locator('#appView').wait_for(state='visible')
+            def popup(w):
+             login(w);entry=p.locator('#dproR13SupportEntry');p.locator('#nav button[data-view="cases"]').click();p.locator('#caseSearch').fill('架空QA');entry.click();assert p.locator('#view-cases').is_visible(), 'modal changed current business view';assert p.locator('#caseSearch').input_value()=='架空QA', 'modal changed input';d=p.locator('#dproR13Support');assert d.is_visible();assert p.locator('#nav > :last-child').get_attribute('id')=='dproR13SupportEntry';assert p.locator('.r13-card').count()==3;cols=p.locator('.r13-cards').evaluate('(n)=>getComputedStyle(n).gridTemplateColumns.split(" ").length');assert cols==(1 if w<=650 else 3);p.screenshot(path=str(out/f'popup-{w}.png'));p.keyboard.press('Escape');assert not d.is_visible();assert p.locator('#view-cases').is_visible(), 'close changed view';assert p.locator('#caseSearch').input_value()=='架空QA', 'close changed input';assert entry.evaluate('(e)=>document.activeElement===e');return cols
+            for w in [1440,768,390,320]:check(f'popup {w}',lambda w=w:popup(w))
+            def tutorial(w):
+             login(w);p.locator('#nav button[data-view="customers"]').click();p.locator('#dproR13SupportEntry').click();p.locator('#dproR13Start').click();p.locator('#r13TutCard').wait_for();bad=[];rects=[]
+             for i in range(15):
+              p.wait_for_timeout(40);a=p.locator('#r13TutCard').bounding_box();t=p.locator('#r13TutHighlight').bounding_box();inter=max(0,min(a['x']+a['width'],t['x']+t['width'])-max(a['x'],t['x']))*max(0,min(a['y']+a['height'],t['y']+t['height'])-max(a['y'],t['y']));rects.append([i+1,round(inter,2),a,t]);
+              if inter>0.1 or a['x']<0 or a['y']<0 or a['x']+a['width']>w+.5 or a['y']+a['height']>p.viewport_size['height']+.5:bad.append(i+1)
+              if i==0:p.screenshot(path=str(out/f'tutorial-{w}.png'))
+              p.locator('#r13Next').click()
+             (out/f'rect-{w}.json').write_text(json.dumps(rects));assert not p.locator('#r13TutCard').is_visible(), 'card did not close';assert p.locator('#view-customers').is_visible(), 'initial customer view not restored';assert not bad,f'overlap/out-of-bounds {bad}';return '15 steps; restored'
+            for w in [1440,768,390,320]:check(f'tutorial {w}',lambda w=w:tutorial(w))
+            def touch(w):
+             login(w);p.locator('#dproR13SupportEntry').click();p.locator('#dproR13Start').click();p.locator('#r13TutCard').wait_for();p.wait_for_timeout(150);h=p.locator('#r13TutHandle').bounding_box();a=p.locator('#r13TutCard').bounding_box();x=h['x']+h['width']/2;y=h['y']+h['height']/2;session=ctx.new_cdp_session(p)
+             # Real Chromium touch events through CDP. Move away from the highlighted heading.
+             for dy in [65,-65,110,-110]:
+              session.send('Input.dispatchTouchEvent',{'type':'touchStart','touchPoints':[{'x':x,'y':y}]});session.send('Input.dispatchTouchEvent',{'type':'touchMove','touchPoints':[{'x':x,'y':max(15,min(p.viewport_size['height']-15,y+dy))}]});session.send('Input.dispatchTouchEvent',{'type':'touchEnd','touchPoints':[]});p.wait_for_timeout(70);z=p.locator('#r13TutCard').bounding_box();
+              if abs(z['y']-a['y'])>2:break
+             assert abs(z['y']-a['y'])>2,'touch card did not move';h=p.locator('#r13TutHandle').bounding_box();session.send('Input.dispatchTouchEvent',{'type':'touchStart','touchPoints':[{'x':h['x']+15,'y':h['y']+15}]});session.send('Input.dispatchTouchEvent',{'type':'touchCancel','touchPoints':[]});p.locator('#r13End').click();assert not p.locator('#r13TutCard').is_visible();return 'CDP touch move and cancel'
+            for w in [390,320]:check(f'touch {w}',lambda w=w:touch(w))
+            def lifecycle():
+             login(1440);p.locator('#dproR13SupportEntry').click();p.locator('#dproR13Start').click();p.locator('#r13TutCard').wait_for();p.locator('#r13Next').click();p.locator('#r13Prev').click();assert '1 / 15' in p.locator('#r13TutHandle').inner_text();p.locator('#nav button[data-view="cases"]').click();assert not p.locator('#r13TutCard').is_visible();p.locator('#dproR13SupportEntry').click();p.locator('#dproR13Start').click();p.locator('#r13TutCard').wait_for();p.locator('#logoutBtn').click();assert not p.locator('#r13TutCard').is_visible();return 'back, replay, manual nav, logout'
+            check('tutorial lifecycle',lifecycle)
+            def links():
+             login(1440);p.locator('#nav button[data-view="cases"]').click();p.locator('#caseSearch').fill('架空QA');
+             for c,url in [('blue','guide-center.html'),('yellow','disposal-support-print.html')]:
+              p.locator('#dproR13SupportEntry').click();assert p.locator('#view-cases').is_visible(), 'opening support changed case view'
+              with ctx.expect_page() as pi:p.locator('.r13-'+c).click()
+              tab=pi.value;tab.wait_for_load_state();assert url in tab.url, tab.url;assert tab.locator('.rolecards [aria-pressed=true] strong').inner_text()=='管理者', 'wrong role selected';
+              with tab.expect_event('close'):tab.locator('#closeTab').click()
+              assert p.locator('#caseSearch').input_value()=='架空QA', 'input lost';assert p.locator('#view-cases').is_visible(), 'view lost'
+             return '2 tabs; state kept'
+            check('demo separate tabs',links)
+            def guides(w):
+             p.set_viewport_size({'width':w,'height':850});n=0
+             for role in ['owner','staff','member']:
+              p.goto(base+'guide-center.html?role='+role);p.locator('.rolecards button').first.wait_for();count=p.locator('#businessSelect option').count()
+              for i in range(count):
+               if w<=700:p.locator('#businessSelect').select_option(str(i))
+               else:p.locator('#toc button').nth(i).click()
+               assert p.locator('#detail h2').inner_text().startswith(str(i+1)+'.');n+=1
+              assert p.evaluate('document.documentElement.scrollWidth <= innerWidth + 1')
+             return n
+            for w in [1440,768,390,320]:check(f'guide {w}',lambda w=w:guides(w))
+            def prints(role,mode):
+             p.set_viewport_size({'width':1440,'height':900});p.goto(base+f'disposal-support-print.html?role={role}&mode={mode}');p.locator('#manual h2').wait_for();p.screenshot(path=str(out/f'print-screen-{role}-{mode}.png'));p.evaluate('''() => { window.__r13PrintCalls=0; Object.defineProperty(window, 'print', {configurable:true, writable:true, value:()=>{window.__r13PrintCalls++}}); }''');p.locator('#printButton').click();p.wait_for_function('window.__r13PrintCalls === 1',timeout=3000);expected=p.locator('#manual h3').all_inner_texts();path=out/f'{role}-{mode}.pdf';p.pdf(path=str(path),prefer_css_page_size=True);d=fitz.open(path);assert all(abs(pg.rect.width-595.28)<2 and abs(pg.rect.height-841.89)<2 for pg in d), 'not A4: '+str([tuple(pg.rect) for pg in d]);assert all(len(pg.get_text().strip())>10 for pg in d), 'empty page';assert mode!='quick' or len(d)==1,f'quick pages={len(d)}';txt=''.join(pg.get_text() for pg in d);compact=lambda s:re.sub(r'\s+','',s);assert all(compact(x) in compact(txt) for x in expected), 'missing headings: '+str([x for x in expected if compact(x) not in compact(txt)]);return {'pages':len(d),'headings':len(expected)}
+            for role in ['owner','staff','member']:
+             for mode in ['quick','detail']:check(f'print {role} {mode}',lambda role=role,mode=mode:prints(role,mode))
+            def safety():assert any(x[0].startswith('popup') and x[1]=='PASS' for x in results), 'No successful navigation; safety not established';assert not writes,writes;assert not errors,errors;return {'blocked':len(blocked),'writes':len(writes),'errors':len(errors)}
+            check('network safety',safety);b.close()
+          finally:
+           server.terminate();(out/'results.json').write_text(json.dumps({'results':results,'blocked':blocked,'writes':writes,'errors':errors},ensure_ascii=False,indent=2));print('TOTAL',sum(x[1]=='PASS' for x in results),'/',len(results));sys.exit(0 if all(x[1]=='PASS' for x in results) else 1)
+          PYQA
+          python /tmp/disposal-r13c-qa.py "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/qa-r13c"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: disposal-r13c-isolated-evidence
+          path: qa-r13c/
