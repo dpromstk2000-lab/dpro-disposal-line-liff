@@ -1,19 +1,15 @@
-name: DISPOSAL Tutorial R3 LIVE QA
+name: Historical (R13C superseded) - DISPOSAL Tutorial R3 LIVE QA
 
+# Historical evidence only. R13C replaces old launcher/guide. Do not run old live auth probes.
 on:
   workflow_dispatch:
-  push:
-    branches: [ main ]
-    paths:
-      - 'config.js'
-      - 'dpro-tutorial-r3.js'
-      - '.github/workflows/disposal-tutorial-r3-live-qa.yml'
 
 permissions:
   contents: read
 
 jobs:
   live-qa:
+    if: ${{ false }} # Retained for historical reference; R13C QA is authoritative.
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
