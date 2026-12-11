@@ -41,13 +41,15 @@ jobs:
           cat > /tmp/disposal-r13c-qa.py <<'PYQA'
           from playwright.sync_api import sync_playwright
           from pathlib import Path
-          import subprocess,sys,time,json,re,os,fitz
+          import subprocess,sys,time,json,re,os,traceback
+          import pymupdf as fitz
           root=Path(sys.argv[1] if len(sys.argv)>1 else '/tmp/disposal/dpro-disposal-line-liff-main');out=Path(sys.argv[2] if len(sys.argv)>2 else '/tmp/disposal_evidence');out.mkdir(parents=True,exist_ok=True)
           server=subprocess.Popen([sys.executable,'-m','http.server','8765','--bind','127.0.0.1','--directory',str(root)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL);time.sleep(.4)
           base='http://127.0.0.1:8765/';results=[];blocked=[];writes=[];errors=[]
           def check(name,fn):
            try:r=fn();results.append([name,'PASS',r]);print('PASS',name,r,flush=True)
-           except Exception as e:results.append([name,'FAIL',str(e)[:500]]);print('FAIL',name,str(e)[:500],flush=True)
+           except Exception as e:
+            detail=traceback.format_exc();results.append([name,'FAIL',detail]);print('FAIL',name,detail,flush=True)
           try:
            with sync_playwright() as pw:
             exe='/usr/bin/chromium' if Path('/usr/bin/chromium').exists() else None;b=pw.chromium.launch(executable_path=exe,args=['--no-sandbox']);ctx=b.new_context(has_touch=True)
@@ -59,7 +61,7 @@ jobs:
             def login(w):
              p.set_viewport_size({'width':w,'height':900 if w>=768 else 740});p.goto(base+'owner-demo.html');p.locator('#adminCode').fill('1234');p.locator('#loginBtn').click();p.locator('#appView').wait_for(state='visible')
             def popup(w):
-             login(w);entry=p.locator('#dproR13SupportEntry');entry.click();d=p.locator('#dproR13Support');assert d.is_visible();assert p.locator('#nav > :last-child').get_attribute('id')=='dproR13SupportEntry';assert p.locator('.r13-card').count()==3;cols=p.locator('.r13-cards').evaluate('(n)=>getComputedStyle(n).gridTemplateColumns.split(" ").length');assert cols==(1 if w<=650 else 3);p.screenshot(path=str(out/f'popup-{w}.png'));p.keyboard.press('Escape');assert not d.is_visible();assert entry.evaluate('(e)=>document.activeElement===e');return cols
+             login(w);entry=p.locator('#dproR13SupportEntry');p.locator('#nav button[data-view="cases"]').click();p.locator('#caseSearch').fill('架空QA');entry.click();assert p.locator('#view-cases').is_visible(), 'modal changed current business view';assert p.locator('#caseSearch').input_value()=='架空QA', 'modal changed input';d=p.locator('#dproR13Support');assert d.is_visible();assert p.locator('#nav > :last-child').get_attribute('id')=='dproR13SupportEntry';assert p.locator('.r13-card').count()==3;cols=p.locator('.r13-cards').evaluate('(n)=>getComputedStyle(n).gridTemplateColumns.split(" ").length');assert cols==(1 if w<=650 else 3);p.screenshot(path=str(out/f'popup-{w}.png'));p.keyboard.press('Escape');assert not d.is_visible();assert p.locator('#view-cases').is_visible(), 'close changed view';assert p.locator('#caseSearch').input_value()=='架空QA', 'close changed input';assert entry.evaluate('(e)=>document.activeElement===e');return cols
             for w in [1440,768,390,320]:check(f'popup {w}',lambda w=w:popup(w))
             def tutorial(w):
              login(w);p.locator('#nav button[data-view="customers"]').click();p.locator('#dproR13SupportEntry').click();p.locator('#dproR13Start').click();p.locator('#r13TutCard').wait_for();bad=[];rects=[]
@@ -68,7 +70,7 @@ jobs:
               if inter>0.1 or a['x']<0 or a['y']<0 or a['x']+a['width']>w+.5 or a['y']+a['height']>p.viewport_size['height']+.5:bad.append(i+1)
               if i==0:p.screenshot(path=str(out/f'tutorial-{w}.png'))
               p.locator('#r13Next').click()
-             (out/f'rect-{w}.json').write_text(json.dumps(rects));assert not p.locator('#r13TutCard').is_visible();assert p.locator('#view-customers').is_visible();assert not bad,f'overlap/out-of-bounds {bad}';return '15 steps; restored'
+             (out/f'rect-{w}.json').write_text(json.dumps(rects));assert not p.locator('#r13TutCard').is_visible(), 'card did not close';assert p.locator('#view-customers').is_visible(), 'initial customer view not restored';assert not bad,f'overlap/out-of-bounds {bad}';return '15 steps; restored'
             for w in [1440,768,390,320]:check(f'tutorial {w}',lambda w=w:tutorial(w))
             def touch(w):
              login(w);p.locator('#dproR13SupportEntry').click();p.locator('#dproR13Start').click();p.locator('#r13TutCard').wait_for();p.wait_for_timeout(150);h=p.locator('#r13TutHandle').bounding_box();a=p.locator('#r13TutCard').bounding_box();x=h['x']+h['width']/2;y=h['y']+h['height']/2;session=ctx.new_cdp_session(p)
@@ -84,9 +86,11 @@ jobs:
             def links():
              login(1440);p.locator('#nav button[data-view="cases"]').click();p.locator('#caseSearch').fill('架空QA');
              for c,url in [('blue','guide-center.html'),('yellow','disposal-support-print.html')]:
-              p.locator('#dproR13SupportEntry').click()
+              p.locator('#dproR13SupportEntry').click();assert p.locator('#view-cases').is_visible(), 'opening support changed case view'
               with ctx.expect_page() as pi:p.locator('.r13-'+c).click()
-              tab=pi.value;tab.wait_for_load_state();assert url in tab.url;assert tab.locator('.rolecards [aria-pressed=true]').inner_text().startswith('管理者');tab.locator('#closeTab').click();assert p.locator('#caseSearch').input_value()=='架空QA';assert p.locator('#view-cases').is_visible()
+              tab=pi.value;tab.wait_for_load_state();assert url in tab.url, tab.url;assert tab.locator('.rolecards [aria-pressed=true] strong').inner_text()=='管理者', 'wrong role selected';
+              with tab.expect_event('close'):tab.locator('#closeTab').click()
+              assert p.locator('#caseSearch').input_value()=='架空QA', 'input lost';assert p.locator('#view-cases').is_visible(), 'view lost'
              return '2 tabs; state kept'
             check('demo separate tabs',links)
             def guides(w):
@@ -101,7 +105,7 @@ jobs:
              return n
             for w in [1440,768,390,320]:check(f'guide {w}',lambda w=w:guides(w))
             def prints(role,mode):
-             p.set_viewport_size({'width':1440,'height':900});p.goto(base+f'disposal-support-print.html?role={role}&mode={mode}');p.locator('#manual h2').wait_for();p.evaluate('window.print=()=>{window.__print=(window.__print||0)+1}');p.locator('#printButton').click();assert p.evaluate('window.__print')==1;expected=p.locator('#manual h3').all_inner_texts();path=out/f'{role}-{mode}.pdf';p.pdf(path=str(path),prefer_css_page_size=True);d=fitz.open(path);assert all(abs(pg.rect.width-595.28)<2 and abs(pg.rect.height-841.89)<2 for pg in d);assert all(len(pg.get_text().strip())>10 for pg in d);assert mode!='quick' or len(d)==1,f'quick pages={len(d)}';txt=''.join(pg.get_text() for pg in d);compact=lambda s:re.sub(r'\s+','',s);assert all(compact(x) in compact(txt) for x in expected);return {'pages':len(d),'headings':len(expected)}
+             p.set_viewport_size({'width':1440,'height':900});p.goto(base+f'disposal-support-print.html?role={role}&mode={mode}');p.locator('#manual h2').wait_for();p.screenshot(path=str(out/f'print-screen-{role}-{mode}.png'));p.evaluate('''() => { window.__r13PrintCalls=0; Object.defineProperty(window, 'print', {configurable:true, writable:true, value:()=>{window.__r13PrintCalls++}}); }''');p.locator('#printButton').click();p.wait_for_function('window.__r13PrintCalls === 1',timeout=3000);expected=p.locator('#manual h3').all_inner_texts();path=out/f'{role}-{mode}.pdf';p.pdf(path=str(path),prefer_css_page_size=True);d=fitz.open(path);assert all(abs(pg.rect.width-595.28)<2 and abs(pg.rect.height-841.89)<2 for pg in d), 'not A4: '+str([tuple(pg.rect) for pg in d]);assert all(len(pg.get_text().strip())>10 for pg in d), 'empty page';assert mode!='quick' or len(d)==1,f'quick pages={len(d)}';txt=''.join(pg.get_text() for pg in d);compact=lambda s:re.sub(r'\s+','',s);assert all(compact(x) in compact(txt) for x in expected), 'missing headings: '+str([x for x in expected if compact(x) not in compact(txt)]);return {'pages':len(d),'headings':len(expected)}
             for role in ['owner','staff','member']:
              for mode in ['quick','detail']:check(f'print {role} {mode}',lambda role=role,mode=mode:prints(role,mode))
             def safety():assert any(x[0].startswith('popup') and x[1]=='PASS' for x in results), 'No successful navigation; safety not established';assert not writes,writes;assert not errors,errors;return {'blocked':len(blocked),'writes':len(writes),'errors':len(errors)}
