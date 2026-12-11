@@ -1,6 +1,7 @@
 /* DPRO TUTORIAL / DISPOSAL / BATCH-09 / R3-R4 / STANDARD V1.4 / GUIDE ENTRY BRIDGE */
 (() => {
   'use strict';
+  if (document.getElementById('dproR13SupportEntry')) return;
   const VERSION = 'DPRO-TUTORIAL-DISPOSAL-B09-R3-V1.0-20260829';
   const STORAGE_KEY = 'dpro_tutorial_disposal_b09_v1';
   const POS_KEY = STORAGE_KEY + '_position';
